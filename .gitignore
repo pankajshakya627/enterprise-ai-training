@@ -40,6 +40,7 @@ app/evaluation/reports/
 .cursor/
 
 # Local architecture artifacts and their artifact-only validation
+/.archify/
 /C4-Documentation/
 /.tours/
 /tests/test_architecture_document.py

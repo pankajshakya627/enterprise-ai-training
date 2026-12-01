@@ -145,11 +145,10 @@ evaluations and feedback. The HTML works offline; Datadog links require your acc
 
 ## 1. Architecture
 
-Open the latest [Archify architecture](.archify/architecture-nexaassist-20261021-214925/nexaassist.html)
-for the current answer, RAGAS, feedback, ingestion and Datadog paths. Choose
-**Live** for animation and select a component for its verified code references.
-The [source notes](.archify/architecture-nexaassist-20261021-214925/SOURCE_NOTES.md)
-explain the local snapshot and the limits of this illustrated topology.
+Archify exports are kept locally under `.archify/`. If you have a local export,
+open `nexaassist.html` in your browser. Choose **Live** for animation and select a
+component for its code references. The accompanying `SOURCE_NOTES.md` describes
+the snapshot and its limitations.
 
 Open the [interactive architecture explorer](C4-Documentation/nexaassist-architecture.html)
 for animated C4 views, the document pipeline and clickable code mappings.

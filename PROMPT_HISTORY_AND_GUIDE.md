@@ -1149,9 +1149,9 @@ Attach verified source ranges, validate the native artifact and browser behavior
 and describe animation as illustrative. Preserve the main repository history.
 ```
 
-**Result:** The [Archify diagram](.archify/architecture-nexaassist-20261021-214925/nexaassist.html) contains twelve components, eighteen relationships and thirty-five source ranges. Final delivery/browser checks passed; Live motion and a source passport were exercised, and light/dark captures inspected. Some secondary routes still cross; selecting a component or route helps isolate them.
+**Result:** The local Archify diagram contains twelve components, eighteen relationships and thirty-five source ranges. Final delivery/browser checks passed; Live motion and a source passport were exercised, and light/dark captures inspected. Some secondary routes still cross; selecting a component or route helps isolate them.
 
-An isolated local source snapshot pinned the uncommitted implementation without changing the main project's Git history. It was not published to GitHub. See [source notes](.archify/architecture-nexaassist-20261021-214925/SOURCE_NOTES.md).
+An isolated local source snapshot pinned the uncommitted implementation without changing the main project's Git history. It was not published to GitHub. The source notes are kept with the local `.archify/` export.
 
 **Lesson:** A checked diagram can still have visual trade-offs. Animation demonstrates authored relationships, not measured traffic or elapsed time.
 
