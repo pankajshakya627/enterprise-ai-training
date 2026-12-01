@@ -290,6 +290,7 @@ def main() -> None:
                 value=datetime.now(ZoneInfo(settings.ui_timezone)).date(),
                 key="policy_date",
                 help="Find evidence valid on this date.",
+                on_change=lambda: st.session_state.update(policy_date_selected=True),
             )
             product_id = st.text_input(
                 "Product ID (optional)",
@@ -327,12 +328,15 @@ def main() -> None:
         st.caption("Synthetic NexaBank policies for training.")
         st.caption("Chats stay in this browser session and reset when it ends.")
 
-    if st.session_state["workspace"] == "Agent chat":
-        chat_workspace(api_client(settings.agent_api_base_url), as_of, product_id.strip() or None)
-        return
-
-    if st.session_state["workspace"] == "Service requests":
-        agent_workspace(api_client(settings.agent_api_base_url), as_of, product_id.strip() or None)
+    workspace = st.session_state["workspace"]
+    if workspace in ("Agent chat", "Service requests"):
+        render_agent = chat_workspace if workspace == "Agent chat" else agent_workspace
+        render_agent(
+            api_client(settings.agent_api_base_url),
+            as_of,
+            product_id.strip() or None,
+            default_date=not st.session_state.get("policy_date_selected", False),
+        )
         return
 
     if st.session_state["workspace"] == "Review feedback":

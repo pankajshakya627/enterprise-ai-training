@@ -2,6 +2,8 @@
 
 For copy-paste case and service-request payloads, see the [Inspector examples guide](INSPECTOR_EXAMPLES.md) and [complete 22-example JSON catalog](banking_inspector_examples.json).
 
+For the deployed service, follow the [Horizon Streamable HTTP guide](HORIZON_STREAMABLE_HTTP.md).
+
 The Agent uses MCP for banking by default. Streamlit calls Agent FastAPI.
 The Validator and Action retain their bounded HTTPX client interface and
 validation code. `BankingMCPTransport` sends their calls as typed MCP tools over

@@ -15,7 +15,7 @@ from typing import Literal, Optional
 from fastapi import Depends, FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 ROOT = Path(os.environ.get("NEXA_DATA", Path(__file__).resolve().parents[2]))
 CUSTOMERS = {c["customer_id"]: c for c in json.load(open(ROOT / "customers" / "customers.json"))}
@@ -250,15 +250,23 @@ class CaseCreate(BaseModel):
         priority: Priority retained by this contract.
         summary: Safe concise description of the synthetic banking case.
         related_application_id: Related application id retained by this contract.
+        related_transaction_id: Owned transaction identifier for a dispute.
         channel: Channel retained by this contract.
     """
     model_config = ConfigDict(extra="forbid")
     customer_id: str = Field(pattern=r"^NXC-[0-9]{4}$")
-    category: Literal["LOAN_ENQUIRY", "KYC_ISSUE", "FEE_WAIVER_REQUEST", "COMPLAINT", "SUSPECTED_FRAUD", "DOCUMENT_ANOMALY", "OTHER"]
+    category: Literal["LOAN_ENQUIRY", "KYC_ISSUE", "FEE_WAIVER_REQUEST", "COMPLAINT", "SUSPECTED_FRAUD", "DOCUMENT_ANOMALY", "OTHER", "TRANSACTION_DISPUTE"]
     priority: Literal["LOW", "NORMAL", "HIGH"]
     summary: str = Field(min_length=5, max_length=1000)
     related_application_id: Optional[str] = None
+    related_transaction_id: str | None = Field(default=None, pattern=r"^NXT-[0-9]{6}-[0-9]{4}$", exclude_if=lambda value: value is None)
     channel: Literal["ASSISTANT"] = "ASSISTANT"
+
+    @model_validator(mode="after")
+    def dispute_links_transaction(self) -> CaseCreate:
+        if (self.category == "TRANSACTION_DISPUTE") != (self.related_transaction_id is not None):
+            raise ValueError("A related transaction is required and only allowed for disputes")
+        return self
 
 
 class NoteCreate(BaseModel):
@@ -369,10 +377,18 @@ async def create_case(request: Request, token: str = Depends(auth)):
     """
     def create_case_record(p: CaseCreate):
         cust(p.customer_id)
+        if p.related_transaction_id is not None and not any(
+            row["txn_id"] == p.related_transaction_id
+            for account_id, rows in TXNS.items() if ACCOUNT_OWNER.get(account_id) == p.customer_id
+            for row in rows
+        ):
+            raise ProblemError(422, "validation-error", "Selected transaction must belong to the customer")
         COUNTERS["case"] += 1
         cid = f"NXCASE-{COUNTERS['case']:06d}"
         CASES[cid] = {"case_id": cid, "customer_id": p.customer_id, "category": p.category, "priority": p.priority, "status": "OPEN", "summary": p.summary,
                       "related_application_id": p.related_application_id, "created_at": now(), "notes": [], "escalation": None, "_version": 1}
+        if p.related_transaction_id is not None:
+            CASES[cid]["related_transaction_id"] = p.related_transaction_id
         return 201, _case_view(CASES[cid]), {"ETag": f'"{cid}-1"'}
     return await run_idempotent(request, token, CaseCreate, create_case_record)
 

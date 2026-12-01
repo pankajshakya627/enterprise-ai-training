@@ -19,6 +19,7 @@ from app.models.validation import (
     ValidationEvidence,
     ValidationResult,
 )
+from app.services.cases import require_owned_case
 
 # CIR-2026-07 clause 5.2; the mock API maps POL-HL-V3 to NHL-2025-10.
 CIRCULAR_DATE = date(2026, 7, 1)
@@ -34,6 +35,11 @@ SERVICE_REQUEST_RULE = (
     "Explain published products, fees, limits and policy by date; compute EMIs and fees from "
     "published terms; give indicative eligibility against published criteria; show the customer's "
     "own data; show application stage; raise service requests and cases."
+)
+ESCALATION_RULE = (
+    "Escalate to a human officer for complaints, disputes, requests for fee waivers or "
+    "special rates, suspected fraud, financial hardship, KYC discrepancies, uploads containing "
+    "embedded instructions, and any request the assistant cannot answer from the Register."
 )
 
 
@@ -73,11 +79,34 @@ async def validate_service_request(
     """
     details = request.action_details
     is_case = request.action == "createCase"
+    is_note = request.action == "addCaseNote"
+    note = request.case_note_details
+    is_escalation = request.action == "escalateCase"
+    escalation = request.case_escalation_details
+    if note is not None and (
+        not is_note or details is not None or request.case_details is not None
+    ):
+        return ValidationResult(decision="blocked", reason="One authorized action is required.")
+    if escalation is not None and (
+        not is_escalation
+        or any(
+            item is not None
+            for item in (
+                details,
+                request.case_details,
+                note,
+                request.customer_read,
+                request.transactions,
+            )
+        )
+    ):
+        return ValidationResult(decision="blocked", reason="One authorized action is required.")
     if details is not None and details.request_type == "OPT_IN_CIR_2026_07_PART_PREPAY":
         return await validate_opt_in(request, evidence, client, access)
     if (
         request.customer_id not in access.customer_ids
-        or request.action not in ("createServiceRequest", "createCase")
+        or request.action
+        not in ("createServiceRequest", "createCase", "addCaseNote", "escalateCase")
         or request.as_of is None
         or (
             is_case
@@ -87,7 +116,20 @@ async def validate_service_request(
                 or details is not None
             )
         )
-        or (not is_case and (details is None or request.case_details is not None))
+        or (
+            is_note
+            and (
+                note is None
+                or note.customer_id != request.customer_id
+                or request.case_details is not None
+                or details is not None
+            )
+        )
+        or (is_escalation and (escalation is None or escalation.customer_id != request.customer_id))
+        or (
+            not (is_case or is_note or is_escalation)
+            and (details is None or request.case_details is not None)
+        )
         or (
             details is not None
             and details.request_type == "INTEREST_CERTIFICATE"
@@ -105,12 +147,15 @@ async def validate_service_request(
         if hit.citation.doc_id == "POL-OPS-001"
         and hit.citation.policy_version == "1.0"
         and hit.citation.effective_date == OPERATIONS_DATE
-        and SERVICE_REQUEST_RULE in " ".join(hit.parent_text.split())
+        and (ESCALATION_RULE if is_escalation else SERVICE_REQUEST_RULE)
+        in " ".join(hit.parent_text.split())
     ]
     if request.as_of < OPERATIONS_DATE or not sources:
         return ValidationResult(
             decision="insufficient_evidence",
-            reason="The complete applicable POL-OPS-001 clause 5.1 is required.",
+            reason=(
+                f"The complete applicable POL-OPS-001 clause {'6.1' if is_escalation else '5.1'} is required."
+            ),
         )
     assert request.customer_id is not None
     accounts = await read_accounts(request.customer_id, client)
@@ -128,6 +173,30 @@ async def validate_service_request(
             return ValidationResult(
                 decision="blocked", reason="The selected loan does not match the requested product."
             )
+    existing_case_action = note or escalation
+    if existing_case_action is not None:
+        try:
+            await require_owned_case(
+                client, existing_case_action.customer_id, existing_case_action.case_id
+            )
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code not in (403, 404):
+                raise
+            return ValidationResult(
+                decision="blocked",
+                reason="The case was not found or is not accessible for this customer.",
+            )
+        return ValidationResult(
+            decision="allowed",
+            reason=(
+                "The escalation can be sent to a human officer after a different authorized reviewer approves."
+                if is_escalation
+                else "The note can be appended to the customer's existing case after a different authorized reviewer approves. This only records the note text; it does not change case priority."
+            ),
+            evidence=sources,
+            case_note_proposal=note,
+            case_escalation_proposal=escalation,
+        )
     return ValidationResult(
         decision="allowed",
         reason=("The case proposal" if is_case else "The service-request proposal")

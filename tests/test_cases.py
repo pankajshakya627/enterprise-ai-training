@@ -162,10 +162,25 @@ def test_new_optional_fields_do_not_change_legacy_service_approval_digest() -> N
         proposal=ServiceRequestProposal(customer_id="NXC-0001", request_type="CALLBACK"),
     )
     legacy = {
-        "request": request.model_dump(mode="json", exclude={"case_details", "transactions"}),
-        "validation": validation.model_dump(mode="json", exclude={"case_proposal"}),
+        "request": request.model_dump(
+            mode="json",
+            include={
+                "query",
+                "as_of",
+                "product_id",
+                "customer_id",
+                "action",
+                "action_details",
+                "jurisdiction",
+                "top_k",
+            },
+        ),
+        "validation": validation.model_dump(
+            mode="json", exclude={"case_proposal", "case_note_proposal"}
+        ),
     }
     expected = hashlib.sha256(
         json.dumps(legacy, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
+    assert expected == "a39ee772a623ef8326640c8def5bb0da5469e7da552e03eee0c5c59f84d5f01a"
     assert proposal_digest(request, validation) == expected

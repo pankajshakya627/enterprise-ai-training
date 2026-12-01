@@ -24,9 +24,15 @@ from app.models.retrieval import (
     RetrieveTimings,
 )
 from app.models.validation import (
+    CaseEscalationDetails,
+    CaseEscalationReceipt,
+    CaseNoteDetails,
+    CaseNoteReceipt,
     ServiceRequestDetails,
     ServiceRequestProposal,
     ServiceRequestReceipt,
+    SubmittedCaseEscalation,
+    SubmittedCaseNote,
     SubmittedServiceRequest,
     ValidationEvidence,
     ValidationResult,
@@ -35,6 +41,12 @@ from app.models.validation import (
 _CHECKPOINT_MODELS = (
     AgentRequest,
     AgentResponse,
+    CaseEscalationDetails,
+    CaseEscalationReceipt,
+    SubmittedCaseEscalation,
+    CaseNoteDetails,
+    CaseNoteReceipt,
+    SubmittedCaseNote,
     IntentDecision,
     AnswerResponse,
     AnswerCitation,

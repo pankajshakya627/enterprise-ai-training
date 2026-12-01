@@ -30,6 +30,7 @@ RECORD = {
     "mode",
     [
         "selected",
+        "usd",
         "only_owned",
         "no_dates",
         "cursor",
@@ -111,6 +112,8 @@ def test_transactions_enforce_scope_and_return_one_bounded_page(mode: str) -> No
         if mode == "cursor":
             assert value.url.params["cursor"] == "5"
         row = deepcopy(RECORD)
+        if mode == "usd":
+            row["currency"] = "USD"
         if mode == "wrong_account":
             row["account_id"] = "NXA-100002"
         if mode in ("before", "after"):
@@ -156,7 +159,11 @@ def test_transactions_enforce_scope_and_return_one_bounded_page(mode: str) -> No
             assert len(result.transactions.items) == (0 if mode == "empty" else 1)
             assert result.transactions.next_cursor == "5"
             assert json.loads(result.model_dump_json())["transactions"]["items"] == (
-                [] if mode == "empty" else [RECORD]
+                []
+                if mode == "empty"
+                else [{**RECORD, "currency": "USD"}]
+                if mode == "usd"
+                else [RECORD]
             )
     assert len(calls) == (
         0
@@ -217,3 +224,87 @@ def test_transaction_limit_is_enforced_with_unique_rows() -> None:
 
     with pytest.raises(ValueError, match="differ from the authorized query"):
         asyncio.run(run())
+
+
+@pytest.mark.parametrize("kind", ["accounts", "income"])
+@pytest.mark.parametrize(
+    "mode", ["allowed", "no_access", "foreign", "wrong_customer", "bad_shape", "http"]
+)
+def test_customer_fact_reads_enforce_scope_and_validate_bank_response(kind: str, mode: str) -> None:
+    from app.services.customer_context import read_customer_context
+
+    calls = []
+    body = (
+        {"customer_id": "NXC-0010", "accounts": [{"account_id": "NXA-100010"}], "loans": []}
+        if kind == "accounts"
+        else {
+            "customer_id": "NXC-0010",
+            "disclosed_income": {"type": "net_monthly_salary", "amount": 100000},
+            "income_verification": {"status": "VERIFIED", "method": "SALARY_CREDITS"},
+        }
+    )
+    if mode == "wrong_customer":
+        body["customer_id"] = "NXC-0001"
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        assert request.method == "GET" and request.url.path == f"/v1/customers/NXC-0010/{kind}"
+        return httpx.Response(
+            503 if mode == "http" else 200, json={} if mode == "bad_shape" else body
+        )
+
+    async def run():
+        async with httpx.AsyncClient(
+            base_url="http://bank/", transport=httpx.MockTransport(respond)
+        ) as client:
+            return await read_customer_context(
+                AgentRequest(query=f"Show my {kind}", customer_id="NXC-0010", customer_read=kind),
+                client,
+                None
+                if mode == "no_access"
+                else ValidationAccess(customer_ids=set() if mode == "foreign" else {"NXC-0010"}),
+            )
+
+    if mode in ("wrong_customer", "bad_shape", "http"):
+        with pytest.raises((ValueError, httpx.HTTPError)):
+            asyncio.run(run())
+    else:
+        result = asyncio.run(run())
+        assert result.status == ("blocked" if mode in ("no_access", "foreign") else "answered")
+        if result.status == "answered":
+            assert getattr(result, kind).model_dump(mode="json") == body
+    assert len(calls) == (0 if mode in ("no_access", "foreign") else 1)
+
+
+def test_customer_reader_rejects_an_unspecified_read_without_bank_work() -> None:
+    from app.services.customer_context import read_customer_context
+
+    async def run() -> None:
+        async with httpx.AsyncClient(base_url="http://bank/") as client:
+            await read_customer_context(
+                AgentRequest(query="Help", customer_id="NXC-0010"),
+                client,
+                ValidationAccess(customer_ids={"NXC-0010"}),
+            )
+
+    with pytest.raises(ValueError, match="supported customer read"):
+        asyncio.run(run())
+
+
+@pytest.mark.parametrize("authenticated", [False, True])
+def test_customer_read_authentication_and_permission_guidance_are_distinct(
+    authenticated: bool,
+) -> None:
+    from app.services.customer_context import read_customer_context
+
+    async def run():
+        async with httpx.AsyncClient() as client:
+            return await read_customer_context(
+                AgentRequest(query="Show income", customer_id="NXC-0010", customer_read="income"),
+                client,
+                ValidationAccess(customer_ids=set()) if authenticated else None,
+            )
+
+    response = asyncio.run(run())
+    assert response.status == "blocked" and response.suggestions
+    assert ("permission" if authenticated else "Sign in") in response.message

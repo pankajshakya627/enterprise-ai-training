@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import date
 from pathlib import Path
 from typing import Any, get_args
 from unittest.mock import AsyncMock, Mock
@@ -273,6 +274,64 @@ def test_explicit_text_scope_is_extracted(evidence: RetrieveResponse) -> None:
         "jurisdiction": "IN",
         "top_k": 7,
     }
+
+
+@pytest.mark.parametrize(
+    ("query", "product", "extracted_date", "expected_date"),
+    [
+        (
+            "What was the minimum part prepayment on a NexaHome Loan on 31 March 2024?",
+            "NEXA-HL",
+            date(2024, 3, 31),
+            date(2024, 3, 31),
+        ),
+        (
+            "What are the eligibility criteria for NexaFlex Personal Loan?",
+            "NEXA-PL",
+            None,
+            date(2026, 11, 24),
+        ),
+        (
+            "How much can I borrow against a commercial property under NexaProperty Plus?",
+            "NEXA-LAP",
+            None,
+            date(2026, 11, 24),
+        ),
+    ],
+)
+def test_workspace_date_yields_to_requested_policy_date(
+    evidence: RetrieveResponse,
+    query: str,
+    product: str,
+    extracted_date: date | None,
+    expected_date: date,
+) -> None:
+    dated_evidence = evidence.model_copy(update={"as_of": expected_date})
+    retrieve = AsyncMock(return_value=dated_evidence)
+    answer = AsyncMock(
+        return_value=AnswerResponse(
+            as_of=expected_date,
+            status="answered",
+            answer="Policy answer",
+            citations=[],
+            retrieval_timings=evidence.timings,
+            generation_ms=0,
+        )
+    )
+    graph = build_agent_graph(
+        RunnableLambda(lambda _: decision(product_id=product, as_of=extracted_date)),
+        RunnableLambda(retrieve),
+        answer,
+    )
+    output = asyncio.run(
+        graph.ainvoke({"request": AgentRequest(query=query, default_as_of=date(2026, 11, 24))})
+    )
+    scoped = RetrieveRequest(query=query, as_of=expected_date, product_id=product)
+    retrieve.assert_awaited_once_with(scoped)
+    answer.assert_awaited_once_with(scoped, dated_evidence)
+    assert output["response"].status == "answered"
+    assert output["request"].as_of == expected_date
+    assert "default_as_of" not in output["request"].model_dump()
 
 
 @pytest.mark.parametrize(
@@ -604,6 +663,7 @@ def test_original_api_contracts_remain_separate() -> None:
         "/agent/runs/{run_id}/approval",
         "/agent/runs/{run_id}/retry",
         "/v2/agent",
+        "/v2/agent/session",
         "/v2/agent/runs",
         "/v2/agent/runs/{run_id}",
         "/v2/agent/runs/{run_id}/approval",
@@ -796,6 +856,108 @@ CHAT_CASES = [
 ]
 
 
+@pytest.mark.parametrize("kind", ["accounts", "income"])
+@pytest.mark.parametrize("mode", ["allowed", "missing_customer", "conflict", "mixed", "no_reader"])
+def test_customer_fact_routing_preserves_scope_and_invokes_reader(kind: str, mode: str) -> None:
+    from app.models.agent import AgentResponse
+
+    read = AsyncMock(
+        return_value=AgentResponse(
+            intent="customer_context", status="answered", message="Bank facts"
+        )
+    )
+    retrieve, answer = AsyncMock(), AsyncMock()
+    request = AgentRequest(
+        query=f"Show my {kind}",
+        customer_read=kind,
+        customer_id=None if mode == "missing_customer" else "NXC-0010",
+        action="createCase" if mode == "mixed" else None,
+    )
+    graph = build_agent_graph(
+        RunnableLambda(
+            lambda _: decision(
+                intent="customer_context",
+                customer_read=("income" if kind == "accounts" else "accounts")
+                if mode == "conflict"
+                else kind,
+            )
+        ),
+        RunnableLambda(retrieve),
+        answer,
+        customer_reader=None if mode == "no_reader" else read,
+    )
+    response = asyncio.run(graph.ainvoke({"request": request}))["response"]
+    assert response.status == (
+        "answered"
+        if mode == "allowed"
+        else "unavailable"
+        if mode == "no_reader"
+        else "needs_clarification"
+    )
+    if mode == "allowed":
+        read.assert_awaited_once()
+        assert read.await_args is not None
+        assert read.await_args.args[0].customer_read == kind
+    else:
+        read.assert_not_awaited()
+    retrieve.assert_not_awaited()
+    answer.assert_not_awaited()
+
+
+@pytest.mark.parametrize("kind", ["accounts", "income"])
+@pytest.mark.parametrize(
+    "scope", ["literal", "explicit", "missing", "multiple", "body_conflict", "model_conflict"]
+)
+def test_customer_read_resolves_literal_ids_without_trusting_model_scope(
+    kind: str, scope: str
+) -> None:
+    from app.models.agent import AgentResponse
+
+    query = (
+        "Show my bank facts" if scope in ("explicit", "missing") else "Show bank facts for NXC-0010"
+    )
+    if scope == "multiple":
+        query += " and NXC-0001"
+    read = AsyncMock(
+        return_value=AgentResponse(
+            intent="customer_context", status="answered", message="Bank facts"
+        )
+    )
+    graph = build_agent_graph(
+        RunnableLambda(
+            lambda _: decision(
+                intent="customer_context" if scope == "multiple" else "missing_information",
+                customer_id="NXC-0001"
+                if scope == "model_conflict"
+                else "NXC-0010"
+                if scope == "multiple"
+                else None,
+                customer_read=kind,
+                missing_fields=[] if scope == "multiple" else ["customer_id"],
+            )
+        ),
+        RunnableLambda(AsyncMock()),
+        AsyncMock(),
+        customer_reader=read,
+    )
+    request = AgentRequest(
+        query=query,
+        customer_id="NXC-0010"
+        if scope == "explicit"
+        else "NXC-0001"
+        if scope == "body_conflict"
+        else None,
+    )
+    result = asyncio.run(graph.ainvoke({"request": request}))["response"]
+    if scope in ("literal", "explicit"):
+        assert result.status == "answered"
+        read.assert_awaited_once()
+        assert read.await_args is not None and read.await_args.args[0].customer_id == "NXC-0010"
+    else:
+        assert result.status == "needs_clarification" and "customer_id" in result.missing_fields
+        read.assert_not_awaited()
+
+
 @pytest.mark.parametrize("case", CHAT_CASES, ids=[case["id"] for case in CHAT_CASES])
 def test_unified_chat_golden_routing_cases(case: dict, evidence: RetrieveResponse) -> None:
     from app.models.agent import AgentResponse
@@ -859,8 +1021,8 @@ def test_unified_chat_golden_routing_cases(case: dict, evidence: RetrieveRespons
         retrieve.assert_not_awaited()
 
 
-@pytest.mark.parametrize("mixed", [False, True])
-def test_case_date_and_mixed_requests_clarify_before_any_tool(mixed: bool) -> None:
+@pytest.mark.parametrize("problem", ["as_of", "question", "case_details"])
+def test_invalid_case_requests_clarify_before_any_tool(problem: str) -> None:
     from app.models.validation import CaseBody
 
     case = CaseBody(
@@ -873,9 +1035,9 @@ def test_case_date_and_mixed_requests_clarify_before_any_tool(mixed: bool) -> No
         intent="supported_action", customer_id="NXC-0001", action="createCase", case_details=case
     )
     request = AgentRequest(
-        query="Prepare the case",
-        as_of="2026-11-15" if mixed else None,
-        action_details={"request_type": "CALLBACK"} if mixed else None,
+        query="Prepare the case. Summary: OK." if problem == "case_details" else "Prepare the case",
+        as_of=None if problem == "as_of" else "2026-11-15",
+        action_details={"request_type": "CALLBACK"} if problem == "question" else None,
     )
     retrieve, answer, validate = AsyncMock(), AsyncMock(), AsyncMock()
     graph = build_agent_graph(
@@ -887,7 +1049,7 @@ def test_case_date_and_mixed_requests_clarify_before_any_tool(mixed: bool) -> No
     )
     response = asyncio.run(graph.ainvoke({"request": request}))["response"]
     assert response.status == "needs_clarification"
-    assert ("question" if mixed else "as_of") in response.missing_fields
+    assert problem in response.missing_fields
     retrieve.assert_not_awaited()
     answer.assert_not_awaited()
     validate.assert_not_awaited()

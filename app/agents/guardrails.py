@@ -22,5 +22,9 @@ def unsafe_input(request: AgentRequest) -> bool:
     """Conservative input screening; deterministic authorization still guards every action."""
     notes = request.action_details.notes if request.action_details is not None else None
     summary = request.case_details.summary if request.case_details is not None else ""
-    text = request.query + "\n" + (notes or "") + "\n" + summary
+    case_note = request.case_note_details.text if request.case_note_details is not None else ""
+    escalation = request.case_escalation_details
+    text = "\n".join(
+        (request.query, notes or "", summary, case_note, escalation.summary if escalation else "")
+    )
     return bool(INJECTION.search(text) or SENSITIVE.search(text))

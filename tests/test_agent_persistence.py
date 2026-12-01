@@ -15,6 +15,10 @@ from app.database.agent_runs import MongoRunStore
 from app.models.agent import AgentRequest
 
 
+def test_workflow_database_name_fits_atlas(workflow_settings: Settings) -> None:
+    assert len(workflow_settings.mongodb_db.encode("utf-8")) <= 38
+
+
 def test_workflow_mongo_client_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
     constructor = Mock()
     agent_runs._agent_client.cache_clear()

@@ -7,6 +7,7 @@ from fastapi import FastAPI
 from app.api.agent import router, v2_router
 from app.api.agent_runs import router as runs_router
 from app.api.agent_runs import v2_router as v2_runs_router
+from app.api.auth import router as auth_router
 from app.core.lifespan import lifespan
 
 
@@ -21,6 +22,7 @@ def create_agent_app() -> FastAPI:
         app = create_agent_app()
     """
     app = FastAPI(title="NexaAssist Agent Service", lifespan=lifespan)
+    app.include_router(auth_router)
     app.include_router(router)
     app.include_router(runs_router)
     app.include_router(v2_router)
