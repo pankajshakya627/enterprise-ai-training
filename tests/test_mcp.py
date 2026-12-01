@@ -24,6 +24,7 @@ from app.models.answer import AnswerDraft
 from app.models.retrieval import RetrieveRequest
 from app.services import agent as agent_service
 from app.services import agent_mcp_retrieval as mcp_retrieval
+from app.services.agent_retrieval import retrieve_over_http
 
 REQUEST = {"query": "Maximum NexaHome loan amount?", "as_of": "2026-10-01", "product_id": "NEXA-HL"}
 RESPONSE = {
@@ -52,6 +53,12 @@ def test_real_protocol_discovery_contract_prompt_and_retrieval(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls = []
+    settings = AgentSettings(
+        _env_file=None,
+        rag_base_url="http://configured-local-rag/",
+        agent_http_timeout_seconds=42,
+    )
+    monkeypatch.setattr(policy_client, "get_agent_settings", lambda: settings)
 
     def respond(request: httpx.Request) -> httpx.Response:
         calls.append(json.loads(request.content))
@@ -63,8 +70,15 @@ def test_real_protocol_discovery_contract_prompt_and_retrieval(
             base_url="http://rag/", transport=httpx.MockTransport(respond)
         ) as http:
             server = policy_server.build_mcp_server(http)
-            monkeypatch.setattr(policy_client, "StdioTransport", lambda **kwargs: server)
-            report = await policy_client.inspect_policy(RetrieveRequest.model_validate(REQUEST))
+            transport_factory = Mock(return_value=server)
+            monkeypatch.setattr(policy_client, "StdioTransport", transport_factory)
+            request = RetrieveRequest.model_validate(REQUEST)
+            report = await policy_client.inspect_policy(request)
+            assert transport_factory.call_args is not None
+            assert transport_factory.call_args.kwargs.get("env") == {
+                "RAG_BASE_URL": "http://configured-local-rag/",
+                "AGENT_HTTP_TIMEOUT_SECONDS": "42.0",
+            }
             assert len(calls) == 1
             assert calls[0] == RetrieveRequest.model_validate(REQUEST).model_dump(mode="json")
             assert report["retrieval"] == RESPONSE
@@ -93,6 +107,10 @@ def test_real_protocol_discovery_contract_prompt_and_retrieval(
                 with pytest.raises(MCPError, match="explicit as_of date"):
                     await client.get_prompt("explain_policy", {"request_json": "{}"})
             assert len(calls) == 1
+
+            rest = await retrieve_over_http(request, http)
+            assert rest.model_dump(mode="json") == report["retrieval"]
+            assert calls == [request.model_dump(mode="json")] * 2
 
     asyncio.run(run())
 

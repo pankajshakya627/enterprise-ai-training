@@ -12,16 +12,22 @@ import structlog
 from fastmcp import Client
 from fastmcp.client.transports import StdioTransport
 
+from app.core.config import get_agent_settings
 from app.models.retrieval import RetrieveRequest, RetrieveResponse
 
 
 async def inspect_policy(request: RetrieveRequest) -> dict:
+    settings = get_agent_settings()
     transport = StdioTransport(
         command=sys.executable,
         args=["-m", "app.mcp.server"],
         cwd=str(Path(__file__).resolve().parents[2]),
+        env={
+            "RAG_BASE_URL": str(settings.rag_base_url),
+            "AGENT_HTTP_TIMEOUT_SECONDS": str(settings.agent_http_timeout_seconds),
+        },
     )
-    async with Client(transport) as client:
+    async with Client(transport, timeout=settings.agent_http_timeout_seconds) as client:
         tools = await client.list_tools()
         if {tool.name for tool in tools} != {"retrieve_policy"}:
             raise ValueError("The server must expose only the approved retrieval tool")

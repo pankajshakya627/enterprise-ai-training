@@ -209,7 +209,43 @@ npx -y @modelcontextprotocol/inspector@2.13.0 --cli \
 - `prompts/get`: dated, citation-oriented instructions. Fetching this template does not invoke a model or prove prompt adherence.
 - `tools/call`: typed evidence including `as_of`, `results`, `amendments` and `timings`. The recorded synthetic-policy query returned clause 4.1 from POL-HL-V3, maximum INR 7.5 crore, five results and one amendment.
 
-Recorded live responses are under `app/evaluation/results/mcp_session_20261104/`. Both Python and Inspector used the configured real RAG HTTP service and Atlas corpus. The repository's banking policies are synthetic. The independent client tested here is Inspector, not Claude Desktop.
+Recorded live responses are under `app/evaluation/results/mcp_session_20261104/`. Both Python and Inspector used the configured real RAG HTTP service and Atlas corpus. The repository's banking policies are synthetic. The Python demo forwards its configured RAG URL and timeout to the stdio server.
+
+### Second AI client: Claude Code
+
+Start the local RAG API with `make run-rag`. In a separate working directory, save
+the following as `nexa-policy.json`. Replace both absolute paths with your repo
+path and use the address of your running local RAG API.
+
+```json
+{
+  "mcpServers": {
+    "nexa_policy": {
+      "type": "stdio",
+      "command": "/absolute/path/to/repo/.venv/bin/python",
+      "args": ["-m", "app.mcp.server"],
+      "env": {
+        "PYTHONPATH": "/absolute/path/to/repo",
+        "RAG_BASE_URL": "http://127.0.0.1:8000/"
+      }
+    }
+  }
+}
+```
+
+```sh
+claude -p --mcp-config nexa-policy.json --strict-mcp-config \
+  --tools "" --allowedTools mcp__nexa_policy__retrieve_policy -- \
+  'Use retrieve_policy for the NexaHome maximum loan amount as of 2026-10-01. Use product NEXA-HL, then cite the document, clause, and effective date.'
+```
+
+On 1 December 2026, Inspector 2.13.0 and Claude Code 2.1.332 called the same
+FastMCP 4.1.6 stdio server with a real synthetic RAG corpus. Inspector returned
+five results and one amendment. Claude Code cited **POL-HL-V3, clause 4.1**,
+effective **2025-10-01**, for the **₹7,50,00,000** maximum as of **2026-10-01**.
+The Python MCP client read the schema resource and explanation prompt and
+retrieved the same supporting policy. The stdio initialization smoke test
+negotiated MCP **2025-11-25** using the Python MCP SDK **2.3.0**.
 
 ## Failure demonstration
 
