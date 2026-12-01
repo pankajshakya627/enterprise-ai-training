@@ -43,7 +43,9 @@ def hit(number: int = 1, text: str = "Maximum amount is 7.5 crore.") -> Retrieve
     )
 
 
-def run_answer(settings: Settings, hits: list[RetrieveHit], draft: dict[str, Any]) -> Any:
+def run_answer(
+    settings: Settings, hits: list[RetrieveHit], draft: dict[str, Any], *, query: str = "limit"
+) -> Any:
     response = RetrieveResponse(
         as_of=date(2026, 10, 1),
         results=hits,
@@ -54,7 +56,7 @@ def run_answer(settings: Settings, hits: list[RetrieveHit], draft: dict[str, Any
     chain = build_answer_chain(
         RunnableLambda(lambda _request: response), cast(BaseChatModel, llm), settings
     )
-    return asyncio.run(chain.ainvoke(RetrieveRequest(query="limit", as_of=response.as_of)))
+    return asyncio.run(chain.ainvoke(RetrieveRequest(query=query, as_of=response.as_of)))
 
 
 def test_answer_returns_verified_quote(settings: Settings) -> None:
@@ -147,6 +149,32 @@ def test_invalid_citations_get_only_one_repair_attempt(
     assert prompts[0]["variables"]["citation_feedback"] == ""
     assert "previous draft failed" in prompts[1]["variables"]["citation_feedback"]
     assert all(prompt["variables"]["query"] == "maximum" for prompt in prompts)
+
+
+def test_fee_answer_checks_the_base_policy_tax_rate_during_generation_and_repair(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    annotation = Mock(side_effect=lambda **_: nullcontext())
+    monkeypatch.setattr(observability, "LLMObs", Mock(enabled=True, annotation_context=annotation))
+    run_answer(
+        settings,
+        [
+            hit(1, "The revised processing fee is 0.30% plus GST."),
+            hit(2, "All fees are exclusive of GST at 18%, which is charged additionally."),
+        ],
+        {
+            "status": "answered",
+            "answer": "The processing fee is 0.30% plus GST [1].",
+            "evidence": [{"evidence_id": 1, "quote": "invalid quote"}],
+        },
+        query="What is the current processing fee?",
+    )
+    prompts = [call.kwargs["prompt"] for call in annotation.call_args_list]
+    assert len(prompts) == 2
+    initial, repair = [prompt["variables"]["citation_feedback"] for prompt in prompts]
+    assert "general fee clause" in initial
+    assert "state and cite the applicable GST percentage" in initial
+    assert initial in repair and "previous draft failed" in repair
 
 
 @pytest.mark.parametrize(

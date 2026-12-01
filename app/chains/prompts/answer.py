@@ -6,6 +6,13 @@ from langchain_core.prompts import ChatPromptTemplate
 
 ANSWER_PROMPT_ID = "nexaassist-policy-answer"
 ANSWER_PROMPT_VERSION = "1.0.0"
+FEE_CITATION_GUIDANCE = (
+    "Check the applicable amendment and the underlying policy's general fee clause. "
+    "If the amendment says plus GST without a rate, state and cite the applicable GST "
+    "percentage when the underlying policy gives it. A rate stated only for a different fee "
+    "does not establish this fee's rate. Preserve applicable fees, taxes, and dates during "
+    "citation repair."
+)
 ANSWER_PROMPT = ChatPromptTemplate.from_messages(
     [
         (

@@ -10,7 +10,12 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.runnables import Runnable, RunnableLambda
 
 from app.chains.context import assemble_context, render_context
-from app.chains.prompts.answer import ANSWER_PROMPT, ANSWER_PROMPT_ID, ANSWER_PROMPT_VERSION
+from app.chains.prompts.answer import (
+    ANSWER_PROMPT,
+    ANSWER_PROMPT_ID,
+    ANSWER_PROMPT_VERSION,
+    FEE_CITATION_GUIDANCE,
+)
 from app.core.config import Settings
 from app.core.observability import prompt_annotation_context
 from app.models.answer import AnswerCitation, AnswerDraft, AnswerResponse
@@ -60,16 +65,16 @@ def build_answer_chain(
             return response
 
         started = perf_counter()
+        citation_feedback = (
+            FEE_CITATION_GUIDANCE if re.search(r"\bfees?\b", request.query, re.IGNORECASE) else ""
+        )
         for attempt in range(2):
             variables = {
                 "query": request.query,
                 "as_of": request.as_of.isoformat(),
                 "product_id": request.product_id or "All products",
                 "context": render_context(sources),
-                "citation_feedback": ""
-                if attempt == 0
-                else "The previous draft failed citation validation. Copy exact contiguous "
-                "quotes and ensure every evidence ID matches its inline markers.",
+                "citation_feedback": citation_feedback,
             }
             with prompt_annotation_context(
                 ANSWER_PROMPT,
@@ -105,6 +110,11 @@ def build_answer_chain(
                 )
             ):
                 logger.warning("answer_citation_validation_failed", attempt=attempt + 1)
+                citation_feedback = (
+                    f"{citation_feedback} The previous draft failed citation validation. "
+                    "Copy exact contiguous quotes and ensure every evidence ID matches its "
+                    "inline markers."
+                ).strip()
                 continue
 
             response.status = "answered"
