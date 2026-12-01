@@ -428,6 +428,7 @@ def test_unified_chat_keeps_failed_turn_and_safe_error(unified_screen, failure: 
     if failure == "older_api":
         app.text_input(key="agent_token").set_value("owner-synthetic-credential").run()
     app.chat_input[0].set_value("Maximum loan amount for nexa home loan").run()
+    assert not app.exception and app.error
     assert not app.exception and len(app.error) == 1
     assert "private diagnostic" not in str([item.value for item in app.error])
     if failure == "older_api":

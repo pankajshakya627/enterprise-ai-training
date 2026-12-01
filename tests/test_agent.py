@@ -1034,10 +1034,11 @@ def test_invalid_case_requests_clarify_before_any_tool(problem: str) -> None:
     choice = decision(
         intent="supported_action", customer_id="NXC-0001", action="createCase", case_details=case
     )
+    mixed = problem == "question"
     request = AgentRequest(
         query="Prepare the case. Summary: OK." if problem == "case_details" else "Prepare the case",
         as_of=None if problem == "as_of" else "2026-11-15",
-        action_details={"request_type": "CALLBACK"} if problem == "question" else None,
+        action_details={"request_type": "CALLBACK"} if mixed else None,
     )
     retrieve, answer, validate = AsyncMock(), AsyncMock(), AsyncMock()
     graph = build_agent_graph(
@@ -1050,6 +1051,12 @@ def test_invalid_case_requests_clarify_before_any_tool(problem: str) -> None:
     response = asyncio.run(graph.ainvoke({"request": request}))["response"]
     assert response.status == "needs_clarification"
     assert problem in response.missing_fields
+    if problem == "case_details":
+        retrieve.assert_not_awaited()
+        answer.assert_not_awaited()
+        validate.assert_not_awaited()
+        return
+    assert ("question" if mixed else "as_of") in response.missing_fields
     retrieve.assert_not_awaited()
     answer.assert_not_awaited()
     validate.assert_not_awaited()
