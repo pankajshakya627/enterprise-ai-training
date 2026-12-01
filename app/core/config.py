@@ -64,6 +64,7 @@ class Settings(BaseSettings):
     vector_index_name: str = "policy_chunks_v1"
     mongodb_parent_collection: str = "policy_sections"
     mongodb_feedback_collection: str = "policy_feedback"
+    mongodb_staff_credentials_collection: str = Field(default="staff_credentials", min_length=1)
     mongodb_agent_runs_collection: str = "agent_runs"
     mongodb_agent_checkpoints_collection: str = "agent_checkpoints"
     mongodb_agent_writes_collection: str = "agent_checkpoint_writes"
@@ -211,6 +212,7 @@ class AgentSettings(BaseSettings):
     banking_api_token: SecretStr | None = Field(default=None, min_length=1)
     agent_validation_token: SecretStr | None = Field(default=None, min_length=32)
     agent_allowed_customer_ids: frozenset[str] = Field(default_factory=frozenset)
+    agent_auth_source: Literal["env", "mongodb"] = "env"
     agent_principals: list[AgentPrincipal] = Field(default_factory=list)
     agent_allow_direct_submit: bool = False
     agent_approval_ttl_seconds: int = Field(default=900, ge=60, le=86400)

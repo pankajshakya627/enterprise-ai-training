@@ -320,10 +320,11 @@ components:
       required: [customer_id, category, priority, summary]
       properties:
         customer_id: {type: string, pattern: '^NXC-[0-9]{4}$'}
-        category: {type: string, enum: [LOAN_ENQUIRY, KYC_ISSUE, FEE_WAIVER_REQUEST, COMPLAINT, SUSPECTED_FRAUD, DOCUMENT_ANOMALY, OTHER]}
+        category: {type: string, enum: [LOAN_ENQUIRY, KYC_ISSUE, FEE_WAIVER_REQUEST, COMPLAINT, SUSPECTED_FRAUD, DOCUMENT_ANOMALY, OTHER, TRANSACTION_DISPUTE]}
         priority: {type: string, enum: [LOW, NORMAL, HIGH]}
         summary: {type: string, minLength: 5, maxLength: 1000}
         related_application_id: {type: string, nullable: true}
+        related_transaction_id: {type: string, pattern: '^NXT-[0-9]{6}-[0-9]{4}$', description: Required only for transaction disputes and must belong to the customer.}
         channel: {type: string, enum: [ASSISTANT], default: ASSISTANT}
     Case:
       type: object
@@ -335,6 +336,7 @@ components:
         priority: {type: string}
         status: {type: string, enum: [OPEN, ESCALATED, RESOLVED], description: Server-controlled}
         summary: {type: string}
+        related_transaction_id: {type: string, pattern: '^NXT-[0-9]{6}-[0-9]{4}$'}
         created_at: {type: string, format: date-time}
         notes: {type: array, items: {$ref: '#/components/schemas/Note'}}
         escalation: {type: object, nullable: true, additionalProperties: true}

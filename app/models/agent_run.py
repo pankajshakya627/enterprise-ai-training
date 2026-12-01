@@ -75,12 +75,17 @@ def proposal_digest(request: AgentRequest, validation: ValidationResult) -> str:
             mode="json",
             exclude={
                 field
-                for field in ("case_details", "transactions")
+                for field in ("case_details", "case_note_details", "transactions", "customer_read")
                 if getattr(request, field) is None
             },
         ),
         "validation": validation.model_dump(
-            mode="json", exclude={"case_proposal"} if validation.case_proposal is None else set()
+            mode="json",
+            exclude={
+                field
+                for field in ("case_proposal", "case_note_proposal")
+                if getattr(validation, field) is None
+            },
         ),
     }
     return hashlib.sha256(

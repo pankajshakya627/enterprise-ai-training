@@ -23,6 +23,7 @@ from app.models.agent import (
 )
 from app.models.validation import SubmittedServiceRequest, ValidationAccess
 from app.services.agent import agent_metrics, orchestrate
+from app.services.banking_mcp import BankingAuthorizationRequired
 from app.services.service_requests import submit_service_request
 
 router = APIRouter()
@@ -34,8 +35,16 @@ router.add_api_route("/health", health, methods=["GET"])
 LEGACY_RESPONSE_EXCLUDE: dict[str, Any] = {
     "suggestions": True,
     "transactions": True,
+    "accounts": True,
+    "income": True,
     "case_submission": True,
-    "validation": {"case_proposal": True},
+    "case_note_submission": True,
+    "case_escalation_submission": True,
+    "validation": {
+        "case_proposal": True,
+        "case_note_proposal": True,
+        "case_escalation_proposal": True,
+    },
 }
 
 
@@ -54,7 +63,14 @@ async def metrics() -> dict[str, int]:
     response_model_exclude={**LEGACY_RESPONSE_EXCLUDE, "submission": True},
 )
 @v2_router.post(
-    "/agent", response_model=AgentResponse, response_model_exclude={"submission", "case_submission"}
+    "/agent",
+    response_model=AgentResponse,
+    response_model_exclude={
+        "submission",
+        "case_submission",
+        "case_note_submission",
+        "case_escalation_submission",
+    },
 )
 async def agent(
     request: AgentRequest,
@@ -78,6 +94,8 @@ async def agent(
         return await orchestrate(
             request, settings, agent_settings, client, access=access, banking_client=bank
         )
+    except BankingAuthorizationRequired:
+        raise HTTPException(status_code=503, detail="Banking authorization required") from None
     except (
         httpx.HTTPError,
         OpenAIError,

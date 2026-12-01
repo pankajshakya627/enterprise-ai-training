@@ -42,9 +42,18 @@ from app.models.banking_mcp import (
 from app.models.validation import ValidationAccess
 
 
+class BankingAuthorizationRequired(RuntimeError):
+    """The operator must reconnect the banking service before new work can proceed."""
+
+
 class BankingOAuth(OAuth):
+    needs_operator_authorization: bool = False
+
     async def redirect_handler(self, authorization_url: str) -> None:
-        raise RuntimeError("Authorize Horizon first: python -m app.mcp.horizon_login")
+        self.needs_operator_authorization = True
+        raise BankingAuthorizationRequired(
+            "Authorize Horizon first: python -m app.mcp.horizon_login"
+        )
 
 
 def banking_oauth(settings: AgentSettings, *, interactive: bool = False) -> OAuth:
@@ -162,6 +171,7 @@ class BankingMCPTransport(httpx.AsyncBaseTransport):
             raise httpx.ConnectError(
                 "Banking MCP requires authenticated customer scope", request=request
             )
+        oauth: OAuth | None = None
         try:
             tool, arguments = self.operation(request)
             transport: StdioTransport | StreamableHttpTransport
@@ -171,6 +181,11 @@ class BankingMCPTransport(httpx.AsyncBaseTransport):
                     and self.settings.banking_mcp_url.scheme != "https"
                 ):
                     raise ValueError("Hosted OAuth requires HTTPS")
+                oauth = (
+                    banking_oauth(self.settings)
+                    if self.settings.banking_mcp_auth_mode == "oauth"
+                    else None
+                )
                 transport = StreamableHttpTransport(
                     url=str(self.settings.banking_mcp_url),
                     httpx_client_factory=mcp_http_client,
@@ -179,9 +194,7 @@ class BankingMCPTransport(httpx.AsyncBaseTransport):
                         self.access,
                         write_grant(tool, arguments) if request.method == "POST" else None,
                     ),
-                    auth=banking_oauth(self.settings)
-                    if self.settings.banking_mcp_auth_mode == "oauth"
-                    else None,
+                    auth=oauth,
                 )
             else:
                 transport = StdioTransport(
@@ -225,6 +238,8 @@ class BankingMCPTransport(httpx.AsyncBaseTransport):
                     headers=envelope.headers,
                     request=request,
                 )
+        except BankingAuthorizationRequired:
+            raise
         except (
             MCPError,
             ToolError,
@@ -235,6 +250,8 @@ class BankingMCPTransport(httpx.AsyncBaseTransport):
             StopIteration,
             httpx2.HTTPError,
         ):
+            if isinstance(oauth, BankingOAuth) and oauth.needs_operator_authorization:
+                raise BankingAuthorizationRequired("Banking authorization required") from None
             raise httpx.ConnectError(
                 "Banking MCP operation could not be confirmed", request=request
             ) from None

@@ -9,7 +9,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from app.models.validation import CaseBody, ServiceRequestProposal
+from app.models.validation import CaseBody, EscalationBody, ServiceRequestProposal
 
 type CustomerId = Annotated[str, Field(pattern=r"^NXC-[0-9]{4}$")]
 type RecordId = Annotated[str, Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")]
@@ -38,6 +38,23 @@ class CustomerRead(BaseModel):
     customer_id: CustomerId
 
 
+class DisclosedIncome(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    type: str
+    amount: int
+
+
+class IncomeVerification(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    status: str
+    method: str
+
+
+class CustomerIncome(CustomerRead):
+    disclosed_income: DisclosedIncome
+    income_verification: IncomeVerification
+
+
 class TransactionDetails(BaseModel):
     model_config = ConfigDict(extra="forbid")
     account_id: RecordId | None = None
@@ -63,6 +80,9 @@ class TransactionRecord(BaseModel):
     account_id: RecordId
     txn_date: date
     amount: int
+    currency: Literal["INR", "USD"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     direction: Literal["debit", "credit"]
     channel: str | None = None
     narration: str
@@ -100,21 +120,6 @@ class CaseRead(CustomerRead):
 class NoteBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     text: str = Field(min_length=1, max_length=2000)
-
-
-class EscalationBody(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    reason: Literal[
-        "COMPLAINT",
-        "FEE_WAIVER_OR_SPECIAL_RATE",
-        "SUSPECTED_FRAUD",
-        "HARDSHIP",
-        "KYC_DISCREPANCY",
-        "UPLOAD_WITH_EMBEDDED_INSTRUCTIONS",
-        "OUT_OF_SCOPE_REQUEST",
-    ]
-    summary: str = Field(min_length=5, max_length=1000)
-    preferred_contact: Literal["CALLBACK", "BRANCH_VISIT", "EMAIL"] = "CALLBACK"
 
 
 class CaseWrite(BaseModel):

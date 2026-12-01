@@ -143,3 +143,38 @@ def test_login_module_entrypoint(monkeypatch) -> None:
     monkeypatch.setattr(asyncio, "run", invoked)
     runpy.run_path(str(Path(horizon_login.__file__)), run_name="__main__")
     assert invoked.call_count == 1
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_oauth_authorization_requirement_is_not_hidden_as_an_outage(
+    tmp_path, monkeypatch, wrapped: bool
+) -> None:
+    from app.services.banking_mcp import BankingAuthorizationRequired
+
+    config = configuration(tmp_path)
+    client = AsyncMock()
+    monkeypatch.setattr("fastmcp.client.auth.oauth.find_available_port", lambda **kw: 54321)
+    auth = banking_mcp.banking_oauth(config)
+
+    async def fail():
+        try:
+            await auth.redirect_handler("https://authorization.example")
+        except BankingAuthorizationRequired as exc:
+            if wrapped:
+                raise RuntimeError("Client failed to connect") from exc
+            raise
+
+    client.__aenter__.side_effect = fail
+    monkeypatch.setattr(banking_mcp, "banking_oauth", lambda _: auth)
+    monkeypatch.setattr(banking_mcp, "Client", lambda *a, **kw: client)
+
+    async def run():
+        adapter = banking_mcp.BankingMCPTransport(
+            config, ValidationAccess(customer_ids={"NXC-0010"})
+        )
+        await adapter.handle_async_request(
+            httpx.Request("GET", "https://bank.example/v1/customers/NXC-0010/accounts")
+        )
+
+    with pytest.raises(BankingAuthorizationRequired):
+        asyncio.run(run())

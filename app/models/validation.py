@@ -152,6 +152,9 @@ class ValidationEvidence(BaseModel):
     quote: str = Field(min_length=1)
 
 
+type TransactionId = Annotated[str, Field(pattern=r"^NXT-[0-9]{6}-[0-9]{4}$")]
+
+
 class CaseBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     customer_id: str = Field(pattern=r"^NXC-[0-9]{4}$")
@@ -163,11 +166,50 @@ class CaseBody(BaseModel):
         "SUSPECTED_FRAUD",
         "DOCUMENT_ANOMALY",
         "OTHER",
+        "TRANSACTION_DISPUTE",
     ]
     priority: Literal["LOW", "NORMAL", "HIGH"]
     summary: str = Field(min_length=5, max_length=1000)
     related_application_id: str | None = None
+    related_transaction_id: TransactionId | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     channel: Literal["ASSISTANT"] = "ASSISTANT"
+
+    @model_validator(mode="after")
+    def dispute_links_transaction(self) -> CaseBody:
+        if (self.category == "TRANSACTION_DISPUTE") != (self.related_transaction_id is not None):
+            raise ValueError("A related transaction is required and only allowed for disputes")
+        return self
+
+
+class CaseNoteDetails(BaseModel):
+    """Exact text to append to one authorized customer's existing case."""
+
+    model_config = ConfigDict(extra="forbid")
+    customer_id: str = Field(pattern=r"^NXC-[0-9]{4}$")
+    case_id: str = Field(pattern=r"^NXCASE-[0-9]{6}$")
+    text: str = Field(min_length=1, max_length=2000, pattern=r"\S")
+
+
+class EscalationBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    reason: Literal[
+        "COMPLAINT",
+        "FEE_WAIVER_OR_SPECIAL_RATE",
+        "SUSPECTED_FRAUD",
+        "HARDSHIP",
+        "KYC_DISCREPANCY",
+        "UPLOAD_WITH_EMBEDDED_INSTRUCTIONS",
+        "OUT_OF_SCOPE_REQUEST",
+    ]
+    summary: str = Field(min_length=5, max_length=1000)
+    preferred_contact: Literal["CALLBACK", "BRANCH_VISIT", "EMAIL"] = "CALLBACK"
+
+
+class CaseEscalationDetails(EscalationBody):
+    customer_id: str = Field(pattern=r"^NXC-[0-9]{4}$")
+    case_id: str = Field(pattern=r"^NXCASE-[0-9]{6}$")
 
 
 class ValidationResult(BaseModel):
@@ -188,6 +230,10 @@ class ValidationResult(BaseModel):
     evidence: list[ValidationEvidence] = Field(default_factory=list)
     proposal: ServiceRequestProposal | None = None
     case_proposal: CaseBody | None = None
+    case_note_proposal: CaseNoteDetails | None = None
+    case_escalation_proposal: CaseEscalationDetails | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     requires_approval: Literal[True] = True
 
     @model_validator(mode="after")
@@ -197,7 +243,15 @@ class ValidationResult(BaseModel):
         Raises:
             ValueError: An allowed proposal requires policy evidence.
         """
-        proposals = int(self.proposal is not None) + int(self.case_proposal is not None)
+        proposals = sum(
+            value is not None
+            for value in (
+                self.proposal,
+                self.case_proposal,
+                self.case_note_proposal,
+                self.case_escalation_proposal,
+            )
+        )
         if proposals > 1 or (self.decision == "allowed") != (proposals == 1):
             raise ValueError("Only an allowed decision can carry a proposal")
         if self.decision == "allowed" and not self.evidence:
@@ -260,6 +314,9 @@ class CaseReceipt(BaseModel):
     priority: str
     summary: str
     related_application_id: str | None
+    related_transaction_id: TransactionId | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     status: Literal["OPEN"]
     created_at: datetime
     notes: list[dict[str, Any]]
@@ -276,4 +333,39 @@ class SubmittedCase(BaseModel):
     model_config = ConfigDict(extra="forbid")
     status: Literal["submitted"] = "submitted"
     case: CaseReceipt
+    evidence: list[ValidationEvidence]
+
+
+class CaseNoteReceipt(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    note_id: str = Field(pattern=r"^NXNOTE-[0-9]{6}$")
+    case_id: str = Field(pattern=r"^NXCASE-[0-9]{6}$")
+    text: str = Field(min_length=1, max_length=2000)
+    created_at: datetime
+
+    @model_validator(mode="after")
+    def aware_timestamp(self) -> CaseNoteReceipt:
+        if self.created_at.utcoffset() is None:
+            raise ValueError("Case note receipt requires a timezone-aware timestamp")
+        return self
+
+
+class SubmittedCaseNote(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    status: Literal["submitted"] = "submitted"
+    note: CaseNoteReceipt
+    evidence: list[ValidationEvidence]
+
+
+class CaseEscalationReceipt(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    escalation_id: str = Field(pattern=r"^NXESC-[0-9]{6}$")
+    case_id: str = Field(pattern=r"^NXCASE-[0-9]{6}$")
+    status: Literal["ESCALATED"]
+    sla_hours: int = Field(gt=0)
+
+
+class SubmittedCaseEscalation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    escalation: CaseEscalationReceipt
     evidence: list[ValidationEvidence]

@@ -24,16 +24,20 @@ from pymongo.errors import PyMongoError
 from app.agents.guardrails import unsafe_input
 from app.core.config import AgentSettings, Settings
 from app.database.agent_runs import MongoRunStore
+from app.database.staff_credentials import load_staff_principal
 from app.models.agent import AgentRequest, AgentSubmissionRequest
 from app.models.agent_run import AgentRunResponse, ApprovalDecision
 from app.models.validation import (
     SubmittedCase,
+    SubmittedCaseEscalation,
+    SubmittedCaseNote,
     SubmittedServiceRequest,
     ValidationAccess,
     ValidationResult,
 )
 from app.services.agent import agent_metrics, build_workflow
-from app.services.cases import submit_case
+from app.services.banking_mcp import BankingAuthorizationRequired
+from app.services.cases import submit_case, submit_case_escalation, submit_case_note
 from app.services.service_requests import submit_service_request
 
 logger = structlog.get_logger()
@@ -118,7 +122,18 @@ class AgentRunService:
                     value += "\n" + self.config.banking_mcp_signing_key.get_secret_value()
         return hashlib.sha256(value.encode()).hexdigest()
 
-    def _owner(self, record: dict[str, Any]) -> ValidationAccess:
+    async def _owner(self, record: dict[str, Any]) -> ValidationAccess:
+        if self.config.agent_auth_source == "mongodb":
+            access = await asyncio.to_thread(
+                load_staff_principal, self.settings, record["owner_id"]
+            )
+            if (
+                access is not None
+                and access.principal_id == record["owner_id"]
+                and (record["customer_id"] is None or record["customer_id"] in access.customer_ids)
+            ):
+                return access
+            raise RunError(403, "The run owner's customer access is no longer authorized")
         for principal in self.config.agent_principals:
             if principal.principal_id == record["owner_id"] and (
                 record["customer_id"] is None or record["customer_id"] in principal.customer_ids
@@ -144,10 +159,12 @@ class AgentRunService:
             raise RunError(404, "Agent run not found")
         return record
 
-    def _graph(self, record: dict[str, Any], lease: str) -> CompiledStateGraph:
+    async def _graph(self, record: dict[str, Any], lease: str) -> CompiledStateGraph:
+        owner_access = await self._owner(record)
+
         async def execute(
             request: AgentRequest, validation: ValidationResult, key: str
-        ) -> SubmittedServiceRequest | SubmittedCase:
+        ) -> SubmittedServiceRequest | SubmittedCase | SubmittedCaseNote | SubmittedCaseEscalation:
             """Recheck banking identity, execution lease and owner access before the external write.
 
             Args:
@@ -171,7 +188,29 @@ class AgentRunService:
             ):
                 raise RunError(409, "The run lease was lost; no new submission was started")
             # Recheck current entitlements immediately before the external write.
-            owner = self._owner(record)
+            owner = await self._owner(record)
+            if self.config.agent_auth_source == "mongodb":
+                current = await self.store.get(record["_id"])
+                reviewer_id = (current or {}).get("approval", {}).get("reviewer_id")
+                reviewer = (
+                    await asyncio.to_thread(load_staff_principal, self.settings, reviewer_id)
+                    if reviewer_id
+                    else None
+                )
+                if (
+                    reviewer is None
+                    or reviewer.principal_id != reviewer_id
+                    or not reviewer.can_approve
+                    or reviewer_id == record["owner_id"]
+                    or request.customer_id not in reviewer.customer_ids
+                ):
+                    raise RunError(
+                        403, "The reviewer's current customer access is no longer authorized"
+                    )
+            if request.action == "addCaseNote":
+                return await submit_case_note(request, validation, self.bank, owner, key)
+            if request.action == "escalateCase":
+                return await submit_case_escalation(request, validation, self.bank, owner, key)
             if request.action == "createCase":
                 return await submit_case(request, validation, self.bank, owner, key)
             return await submit_service_request(
@@ -187,7 +226,7 @@ class AgentRunService:
             self.rag,
             banking_client=self.bank,
             agent_settings=self.config,
-            access=self._owner(record),
+            access=owner_access,
             checkpointer=self.store.checkpointer,
             actioner=execute if self.bank is not None else None,
         )
@@ -232,7 +271,7 @@ class AgentRunService:
             run = await service.get(run_id)
         """
         record = await self._record(run_id)
-        return await self._view(record, self._graph(record, "read-only"))
+        return await self._view(record, await self._graph(record, "read-only"))
 
     async def start(self, request: AgentRequest) -> AgentRunResponse:
         """Create an owner-bound run and begin classified proposal preparation.
@@ -324,7 +363,7 @@ class AgentRunService:
         record, status = claimed, claimed["status"]
         try:
             async with asyncio.timeout(self.config.agent_run_timeout_seconds):
-                graph = self._graph(record, lease)
+                graph = await self._graph(record, lease)
                 view = await self._view(record, graph)
                 if operation == "approve":
                     assert decision is not None
@@ -384,6 +423,13 @@ class AgentRunService:
                 return view
         except RunError:
             raise
+        except BankingAuthorizationRequired:
+            detail = (
+                "Submission is unconfirmed; retry this run without changing its request"
+                if record.get("first_attempt_at") is not None
+                else "Banking authorization required"
+            )
+            raise RunError(503, detail) from None
         except (
             httpx.HTTPError,
             ValueError,

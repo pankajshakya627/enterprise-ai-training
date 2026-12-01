@@ -36,6 +36,130 @@ TYPES = [
     "INTEREST_CERTIFICATE",
     "OPT_IN_CIR_2026_07_PART_PREPAY",
 ]
+
+
+def test_customer_read_extension_preserves_saved_approval_hashes() -> None:
+    from app.models.agent import AgentRequest
+    from app.models.agent_run import proposal_digest
+    from app.models.validation import ValidationResult
+
+    request = AgentRequest(
+        query="Prepare a callback",
+        customer_id="NXC-0010",
+        action="createServiceRequest",
+        action_details={"request_type": "CALLBACK"},
+    )
+    assert (
+        proposal_digest(request, ValidationResult(decision="blocked", reason="Fixture"))
+        == "039a1e286ae7f1f2a4af5c7652473566a122df99ae0076acbeb57e8a1815f8f7"
+    )
+
+
+@pytest.mark.parametrize("after_intent", [False, True])
+def test_banking_reauthorization_preserves_unconfirmed_action_recovery(
+    world, after_intent: bool
+) -> None:
+    from app.services.banking_mcp import BankingAuthorizationRequired
+
+    async def require_authorization(request):
+        if not after_intent or request.method == "POST":
+            raise BankingAuthorizationRequired("private diagnostic")
+
+    async def run():
+        async with world.clients() as client:
+            if not after_intent:
+                world.bank_client.event_hooks["request"].append(require_authorization)
+            started = await client.post("/v2/agent/runs", headers=OWNER, json=payload())
+            if after_intent:
+                assert started.status_code == 201 and started.json()["status"] == "pending_approval"
+                world.bank_client.event_hooks["request"].append(require_authorization)
+                b = started.json()
+                result = await client.post(
+                    "/v2/agent/runs/" + b["run_id"] + "/approval",
+                    headers=REVIEWER,
+                    json={"decision": "approve", "proposal_hash": b["proposal_hash"]},
+                )
+                assert result.status_code == 503 and "unconfirmed" in result.json()["detail"]
+                record = await world.store.get(b["run_id"])
+                assert record["status"] == "unconfirmed" and record["first_attempt_at"] is not None
+            else:
+                assert (
+                    started.status_code == 503
+                    and started.json()["detail"] == "Banking authorization required"
+                )
+            assert world.bank.COUNTERS["sr"] == 0
+
+    asyncio.run(run())
+
+
+def test_independent_agent_reports_safe_banking_authorization_requirement(
+    world, monkeypatch
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from app.services.banking_mcp import BankingAuthorizationRequired
+
+    monkeypatch.setattr(
+        agent_api,
+        "orchestrate",
+        AsyncMock(side_effect=BankingAuthorizationRequired("private diagnostic")),
+    )
+
+    async def run():
+        async with world.clients() as client:
+            r = await client.post(
+                "/v2/agent", headers=OWNER, json={"query": "Show accounts for NXC-0010"}
+            )
+            assert r.status_code == 503 and r.json() == {"detail": "Banking authorization required"}
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("kind", ["accounts", "income"])
+@pytest.mark.parametrize("credential", ["owner", "missing", "invalid", "foreign"])
+def test_customer_reads_cross_api_and_bank_transports_with_authorization(
+    world, kind: str, credential: str
+) -> None:
+    world.classification = IntentDecision(
+        intent="customer_context",
+        product_id=None,
+        as_of=None,
+        customer_id="NXC-0010",
+        action=None,
+        product_required=False,
+        missing_fields=[],
+        customer_read=kind,
+    )
+
+    async def run() -> None:
+        headers = {
+            "owner": OWNER,
+            "missing": {},
+            "invalid": {"Authorization": "Bearer invalid"},
+            "foreign": {"Authorization": "Bearer " + "f" * 32},
+        }[credential]
+        async with world.clients() as client:
+            response = await client.post(
+                "/v2/agent/runs",
+                headers=headers,
+                json={"query": f"Show {kind} for NXC-0010", "customer_id": "NXC-0010"},
+            )
+        if credential == "owner":
+            assert response.status_code == 201, response.text
+            body = response.json()["response"]
+            assert body["status"] == "answered"
+            assert body[kind]["customer_id"] == "NXC-0010"
+            assert len(world.calls) == 1 and world.calls[0].method == "GET"
+        else:
+            assert response.status_code == 403
+            assert not world.calls
+            world.classify.assert_not_called()
+        assert not world.retrievals
+        assert world.bank.COUNTERS["case"] == world.bank.COUNTERS["sr"] == 0
+
+    asyncio.run(run())
+
+
 OWNER = {"Authorization": "Bearer " + "o" * 32}
 REVIEWER = {"Authorization": "Bearer " + "r" * 32}
 WORKFLOW_CASES = [
@@ -1035,6 +1159,178 @@ def test_text_request_clarification_uses_both_mcp_paths_before_approved_action(
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("mode", ["approve", "missing_id", "conflicting_id", "foreign_transaction"])
+def test_transaction_dispute_binds_the_explicit_transaction(world, mode):
+    from app.models.validation import CaseBody
+
+    txn_id = "NXT-100001-0002" if mode == "foreign_transaction" else "NXT-100010-0002"
+    details = CaseBody(
+        customer_id="NXC-0010",
+        category="TRANSACTION_DISPUTE",
+        priority="NORMAL",
+        related_transaction_id=txn_id,
+        summary="Customer disputes a posted merchant debit.",
+    )
+    world.classification = IntentDecision(
+        intent="supported_action",
+        product_id=None,
+        as_of=None,
+        customer_id="NXC-0010",
+        action="createCase",
+        case_details=details,
+        product_required=False,
+        missing_fields=[],
+    )
+
+    async def run():
+        query_id = "" if mode == "missing_id" else txn_id
+        if mode == "conflicting_id":
+            query_id += " or NXT-100010-0003"
+        async with world.clients() as caller:
+            result = await caller.post(
+                "/v2/agent/runs",
+                headers=OWNER,
+                json={
+                    "query": f"Prepare a NORMAL transaction dispute for NXC-0010 {query_id}. "
+                    f"Summary: {details.summary}",
+                    "default_as_of": "2026-10-01",
+                },
+            )
+            assert result.status_code == 201, result.text
+            pending = result.json()
+            assert world.bank.COUNTERS["case"] == 0
+            if mode in {"missing_id", "conflicting_id"}:
+                assert pending["status"] == "needs_clarification"
+                assert pending["response"]["missing_fields"] == ["case_details"]
+                return
+            assert pending["status"] == "pending_approval"
+            assert pending["response"]["validation"]["case_proposal"] == details.model_dump(
+                mode="json"
+            )
+            result = await caller.post(
+                f"/v2/agent/runs/{pending['run_id']}/approval",
+                headers=REVIEWER,
+                json={"decision": "approve", "proposal_hash": pending["proposal_hash"]},
+            )
+            if mode == "foreign_transaction":
+                assert world.bank.COUNTERS["case"] == 0
+                assert result.status_code >= 400 or result.json()["status"] != "submitted"
+                return
+            assert result.status_code == 200, result.text
+            receipt = result.json()["response"]["case_submission"]["case"]
+            assert receipt["related_transaction_id"] == txn_id
+            assert world.bank.CASES[receipt["case_id"]]["related_transaction_id"] == txn_id
+
+    asyncio.run(run())
+
+
+def test_transaction_reference_is_required_only_for_disputes():
+    from pydantic import ValidationError
+
+    from app.models.validation import CaseBody
+
+    fields = {
+        "customer_id": "NXC-0010",
+        "priority": "NORMAL",
+        "summary": "Synthetic merchant debit",
+    }
+    with pytest.raises(ValidationError, match="required and only allowed"):
+        CaseBody.model_validate({**fields, "category": "TRANSACTION_DISPUTE"})
+    with pytest.raises(ValidationError, match="required and only allowed"):
+        CaseBody.model_validate(
+            {**fields, "category": "COMPLAINT", "related_transaction_id": "NXT-100010-0002"}
+        )
+
+
+@pytest.mark.parametrize(
+    "decision", ["approve", "foreign_case", "missing_case", "missing_scope", "timeout"]
+)
+def test_escalation_reviews_exact_case_and_recovers_same_receipt(world, decision):
+    details = {
+        "customer_id": "NXC-0010",
+        "case_id": "NXCASE-000001",
+        "reason": "SUSPECTED_FRAUD",
+        "summary": "Customer reports a duplicate debit at a merchant.",
+        "preferred_contact": "CALLBACK",
+    }
+    world.bank.CASES["NXCASE-000001"] = {
+        "case_id": "NXCASE-000001",
+        "customer_id": "NXC-0001" if decision == "foreign_case" else "NXC-0010",
+        "status": "OPEN",
+        "_version": 1,
+    }
+    if decision == "missing_case":
+        del world.bank.CASES["NXCASE-000001"]
+    world.classification = IntentDecision(
+        intent="supported_action",
+        product_id=None,
+        as_of=None,
+        customer_id="NXC-0010",
+        action="escalateCase",
+        case_escalation_details=details,
+        product_required=False,
+        missing_fields=[],
+    )
+
+    async def run():
+        async with world.clients() as caller:
+            result = await caller.post(
+                "/v2/agent/runs",
+                headers=OWNER,
+                json={
+                    "query": (
+                        "Escalate for NXC-0010 as SUSPECTED_FRAUD."
+                        if decision == "missing_scope"
+                        else "Escalate NXCASE-000001 for NXC-0010 as SUSPECTED_FRAUD. "
+                        "Summary: Customer reports a duplicate debit at a merchant."
+                    ),
+                    "default_as_of": None if decision == "missing_scope" else "2026-10-01",
+                },
+            )
+            assert world.bank.COUNTERS["esc"] == 0
+            if decision == "foreign_case":
+                assert result.status_code == 503
+                assert all(call.method == "GET" for call in world.calls)
+                return
+            assert result.status_code == 201, result.text
+            pending = result.json()
+            if decision == "missing_scope":
+                assert pending["status"] == "needs_clarification"
+                assert pending["response"]["missing_fields"] == ["as_of", "case_escalation_details"]
+                assert not world.calls
+                return
+            if decision == "missing_case":
+                assert pending["status"] == "blocked"
+                return
+            assert pending["status"] == "pending_approval"
+            assert pending["response"]["validation"]["case_escalation_proposal"] == details
+            run_path = f"/v2/agent/runs/{pending['run_id']}"
+            review = {"decision": "approve", "proposal_hash": pending["proposal_hash"]}
+            assert (
+                await caller.post(f"{run_path}/approval", headers=OWNER, json=review)
+            ).status_code == 403
+            if decision == "timeout":
+                world.bank_client.headers["X-Mock-Fault"] = "commit-then-timeout"
+            submitted = await caller.post(f"{run_path}/approval", headers=REVIEWER, json=review)
+            if decision == "timeout":
+                assert submitted.status_code == 503, submitted.text
+                submitted = await caller.post(f"{run_path}/retry", headers=OWNER)
+            assert submitted.status_code == 200, submitted.text
+            receipt = submitted.json()["response"]["case_escalation_submission"]["escalation"]
+            assert receipt == {
+                "case_id": details["case_id"],
+                "escalation_id": "NXESC-000001",
+                "status": "ESCALATED",
+                "sla_hours": 4,
+            }
+            assert world.bank.COUNTERS["esc"] == 1
+            assert (
+                world.bank.CASES[details["case_id"]]["escalation"]["summary"] == details["summary"]
+            )
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("decision", ["approve", "reject", "self", "stale", "timeout"])
 def test_unified_chat_case_uses_exact_approval_and_idempotent_recovery(
     world, decision: str
@@ -1049,7 +1345,7 @@ def test_unified_chat_case_uses_exact_approval_and_idempotent_recovery(
         customer_id="NXC-0001",
         category="LOAN_ENQUIRY",
         priority="LOW",
-        summary="Home-loan documents enquiry",
+        summary="QA only, synthetic inquiry about home-loan documents.",
     )
     world.classification = IntentDecision(
         intent="supported_action",
@@ -1057,7 +1353,11 @@ def test_unified_chat_case_uses_exact_approval_and_idempotent_recovery(
         as_of=None,
         customer_id="NXC-0001",
         action="createCase",
-        case_details=details,
+        case_details=details.model_copy(
+            update={
+                "summary": "QA-only synthetic inquiry about home-loan documents. Obtain approval before submitting."
+            }
+        ),
         product_required=False,
         missing_fields=[],
     )
@@ -1068,8 +1368,8 @@ def test_unified_chat_case_uses_exact_approval_and_idempotent_recovery(
                 "/v2/agent/runs",
                 headers=OWNER,
                 json={
-                    "query": "Prepare a LOW-priority LOAN_ENQUIRY case for NXC-0001 about home-loan documents. Obtain approval before submitting.",
-                    "as_of": "2026-10-01",
+                    "query": "Prepare a LOW-priority LOAN_ENQUIRY case for NXC-0001. Summary: QA only, synthetic inquiry about home-loan documents. Obtain approval before submitting.",
+                    "default_as_of": "2026-10-01",
                 },
             )
             assert first.status_code == 201, first.text
@@ -1117,6 +1417,7 @@ def test_unified_chat_case_uses_exact_approval_and_idempotent_recovery(
                 receipt = result.json()["response"]["case_submission"]["case"]
                 assert receipt["customer_id"] == "NXC-0001"
                 assert receipt["category"] == "LOAN_ENQUIRY" and receipt["priority"] == "LOW"
+                assert receipt["summary"] == details.summary
                 assert world.bank.COUNTERS["case"] == 1
                 repeated = await caller.post(
                     f"/v2/agent/runs/{pending['run_id']}/retry", headers=OWNER
@@ -1246,3 +1547,331 @@ def test_legacy_client_is_directed_to_v2_for_new_clarification_fields(missing: s
     )
     assert response.status == "blocked" and not response.missing_fields
     assert "v2" in response.message
+
+
+@pytest.mark.parametrize("decision", ["approve", "reject", "self", "timeout"])
+def test_chat_review_preserves_owner_history_through_real_api_and_bank(
+    world, monkeypatch, decision: str
+) -> None:
+    from fastapi.testclient import TestClient
+    from streamlit.testing.v1 import AppTest
+
+    from app.core import lifespan
+    from app.models.validation import CaseBody
+    from app.ui import app as ui
+
+    world.classification = IntentDecision(
+        intent="supported_action",
+        product_id=None,
+        as_of=None,
+        customer_id="NXC-0010",
+        action="createCase",
+        product_required=False,
+        missing_fields=[],
+        case_details=CaseBody(
+            customer_id="NXC-0010",
+            category="LOAN_ENQUIRY",
+            priority="LOW",
+            summary="Home-loan documents enquiry",
+        ),
+    )
+    calls = []
+    with asyncio.Runner() as runner:
+        context = world.clients()
+        runner.run(context.__aenter__())
+        monkeypatch.setattr(lifespan, "get_settings", world.app.dependency_overrides[get_settings])
+        try:
+            with TestClient(world.app) as agent_api_client:
+
+                def dispatch(request):
+                    calls.append(request)
+                    response = agent_api_client.request(
+                        request.method,
+                        str(request.url),
+                        content=request.content,
+                        headers=request.headers,
+                    )
+                    return httpx.Response(
+                        response.status_code, content=response.content, request=request
+                    )
+
+                with httpx.Client(
+                    base_url="http://agent", transport=httpx.MockTransport(dispatch)
+                ) as client:
+                    monkeypatch.setattr(ui, "api_client", lambda _: client)
+                    screen = AppTest.from_file(
+                        Path("app/streamlit_app.py").resolve(), default_timeout=20
+                    )
+                    screen.session_state["policy_date"] = date(2026, 10, 1)
+                    screen.run()
+                    screen.text_input(key="agent_token").input("o" * 32).run()
+                    prompt = "Prepare a LOW-priority LOAN_ENQUIRY case about home-loan documents for NXC-0010"
+                    screen.chat_input[0].set_value(prompt).run()
+                    assert not screen.exception and not screen.error
+                    identifier = str(screen.session_state["agent_run"].run_id)
+                    assert screen.session_state["agent_run"].status == "pending_approval"
+                    assert world.bank.COUNTERS["case"] == 0
+                    screen.text_input(key="agent_reviewer_token").input(
+                        ("o" if decision == "self" else "r") * 32
+                    )
+                    next(r for r in screen.radio if r.label == "Reviewer decision").set_value(
+                        "reject" if decision == "reject" else "approve"
+                    )
+                    screen.checkbox[0].check()
+                    if decision == "timeout":
+                        world.bank_client.headers["X-Mock-Fault"] = "commit-then-timeout"
+                    next(
+                        b for b in screen.button if b.label == "Submit reviewer decision"
+                    ).click().run()
+                    expected = {
+                        "approve": "submitted",
+                        "reject": "rejected",
+                        "self": "pending_approval",
+                        "timeout": "unconfirmed",
+                    }[decision]
+                    assert not screen.exception
+                    assert screen.session_state["agent_run"].status == expected
+                    assert bool(screen.error) == (decision in {"self", "timeout"})
+                    assert screen.text_input(key="agent_token").value == "o" * 32
+                    assert len(screen.chat_message) == 2
+                    assert prompt in str([m.value for m in screen.markdown])
+                    assert screen.session_state["agent_chat_turns"][0]["result"].status == expected
+                    assert calls[-2].url.path == f"/v2/agent/runs/{identifier}/approval"
+                    assert calls[-1].method == "GET"
+                    assert calls[-1].headers["Authorization"] == "Bearer " + "o" * 32
+                    count = len(calls)
+                    screen.run()
+                    assert len(calls) == count and len(screen.chat_message) == 2
+                    assert world.bank.COUNTERS["case"] == (
+                        1 if decision in {"approve", "timeout"} else 0
+                    )
+                    if decision == "timeout":
+                        world.bank_client.headers.pop("X-Mock-Fault")
+                        next(
+                            b
+                            for b in screen.button
+                            if b.label == "Retry the same approved operation"
+                        ).click().run()
+                        assert not screen.exception and not screen.error
+                        assert screen.session_state["agent_run"].status == "submitted"
+                        assert calls[-1].url.path == f"/v2/agent/runs/{identifier}/retry"
+                        assert world.bank.COUNTERS["case"] == 1
+                        assert len(screen.chat_message) == 2
+        finally:
+            runner.run(context.__aexit__(None, None, None))
+
+
+def test_mongo_staff_grants_control_saved_runs_and_current_reviewer_approval(
+    world, workflow_settings, monkeypatch
+) -> None:
+    from app.database import staff_credentials
+
+    database = world.store.collection.database
+    monkeypatch.setattr(staff_credentials, "_database", lambda _: database)
+    staff_credentials.seed_staff_credentials(workflow_settings, world.config.agent_principals)
+    world.config.agent_auth_source = "mongodb"
+    collection = database[workflow_settings.mongodb_staff_credentials_collection]
+
+    async def run() -> None:
+        async with world.clients() as caller:
+            start = await caller.post("/v2/agent/runs", headers=OWNER, json=payload())
+            assert start.status_code == 201
+            pending = start.json()
+            path = f"/v2/agent/runs/{pending['run_id']}/approval"
+            body = {"decision": "approve", "proposal_hash": pending["proposal_hash"]}
+            own = await caller.post(path, headers=OWNER, json=body)
+            assert own.status_code == 403 and world.bank.COUNTERS["sr"] == 0
+            collection.update_one({"principal_id": "reviewer"}, {"$set": {"enabled": False}})
+            revoked = await caller.post(path, headers=REVIEWER, json=body)
+            assert revoked.status_code == 403 and world.bank.COUNTERS["sr"] == 0
+            collection.update_one(
+                {"principal_id": "reviewer"},
+                {"$set": {"enabled": True, "customer_ids": ["NXC-0023"]}},
+            )
+            foreign = await caller.post(path, headers=REVIEWER, json=body)
+            assert foreign.status_code == 404 and world.bank.COUNTERS["sr"] == 0
+            collection.update_one(
+                {"principal_id": "reviewer"}, {"$set": {"customer_ids": ["NXC-0010"]}}
+            )
+            approved = await caller.post(path, headers=REVIEWER, json=body)
+            assert approved.status_code == 200 and approved.json()["status"] == "submitted"
+            assert world.bank.COUNTERS["sr"] == 1
+            record = await world.store.get(pending["run_id"])
+            assert record["owner_id"] == "owner"
+            assert record["approval"]["reviewer_id"] == "reviewer"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("decision", ["approve", "reject", "self", "stale", "timeout"])
+def test_case_note_runs_require_exact_review_and_recover_without_duplicates(world, decision):
+    from app.models.validation import CaseNoteDetails
+
+    details = CaseNoteDetails(
+        customer_id="NXC-0010", case_id="NXCASE-000004", text="Please take this on high priority."
+    )
+    world.bank.CASES[details.case_id] = {
+        "case_id": details.case_id,
+        "customer_id": details.customer_id,
+        "category": "LOAN_ENQUIRY",
+        "priority": "LOW",
+        "summary": "Home-loan documents enquiry",
+        "related_application_id": None,
+        "status": "OPEN",
+        "created_at": datetime.now(UTC).isoformat(),
+        "notes": [],
+        "escalation": None,
+        "_version": 1,
+    }
+    world.classification = IntentDecision(
+        intent="supported_action",
+        product_id=None,
+        as_of=None,
+        customer_id="NXC-0010",
+        action="addCaseNote",
+        case_note_details=details,
+        product_required=False,
+        missing_fields=[],
+    )
+
+    async def run():
+        async with world.clients() as caller:
+            prepared = await caller.post(
+                "/v2/agent/runs",
+                headers=OWNER,
+                json={
+                    "query": 'Add note to case NXCASE-000004 for NXC-0010: "Please take this on high priority."',
+                    "as_of": "2026-10-01",
+                },
+            )
+            assert prepared.status_code == 201
+            pending = prepared.json()
+            assert pending["status"] == "pending_approval"
+            assert pending["response"]["validation"]["case_note_proposal"] == details.model_dump(
+                mode="json"
+            )
+            assert world.bank.COUNTERS["note"] == 0 and world.bank.COUNTERS["case"] == 0
+            assert world.bank.CASES[details.case_id]["priority"] == "LOW"
+            legacy = await caller.get(f"/agent/runs/{pending['run_id']}", headers=OWNER)
+            assert legacy.json()["status"] == "blocked" and legacy.json()["proposal_hash"] is None
+            path = f"/v2/agent/runs/{pending['run_id']}/approval"
+            extra = await caller.post(
+                path,
+                headers=REVIEWER,
+                json={
+                    "decision": "approve",
+                    "proposal_hash": pending["proposal_hash"],
+                    "text": "Changed text",
+                },
+            )
+            assert extra.status_code == 422 and world.bank.COUNTERS["note"] == 0
+            if decision == "timeout":
+                world.bank_client.headers["X-Mock-Fault"] = "commit-then-timeout"
+            result = await caller.post(
+                path,
+                headers=OWNER if decision == "self" else REVIEWER,
+                json={
+                    "decision": "reject" if decision == "reject" else "approve",
+                    "proposal_hash": "0" * 64 if decision == "stale" else pending["proposal_hash"],
+                },
+            )
+            if decision in {"self", "stale"}:
+                assert result.status_code == (403 if decision == "self" else 409)
+                assert world.bank.COUNTERS["note"] == 0
+                return
+            if decision == "reject":
+                assert result.json()["status"] == "rejected" and world.bank.COUNTERS["note"] == 0
+                return
+            if decision == "timeout":
+                assert result.status_code == 503 and world.bank.COUNTERS["note"] == 1
+                world.bank_client.headers.pop("X-Mock-Fault")
+                result = await caller.post(
+                    f"/v2/agent/runs/{pending['run_id']}/retry", headers=OWNER
+                )
+            assert result.status_code == 200 and result.json()["status"] == "submitted"
+            assert result.json()["response"]["case_note_submission"]["note"]["text"] == details.text
+            assert (
+                world.bank.COUNTERS["note"] == 1
+                and world.bank.COUNTERS["esc"] == 0
+                and world.bank.COUNTERS["case"] == 0
+            )
+            assert world.bank.CASES[details.case_id]["priority"] == "LOW"
+            assert len(world.bank.CASES[details.case_id]["notes"]) == 1
+            repeated = await caller.post(f"/v2/agent/runs/{pending['run_id']}/retry", headers=OWNER)
+            assert repeated.json() == result.json() and world.bank.COUNTERS["note"] == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("revoked", ["owner", "reviewer", "scope", "review_permission"])
+def test_mongodb_grants_are_rechecked_after_revalidation_before_note_write(
+    world, workflow_settings, monkeypatch, revoked
+):
+    from app.database import staff_credentials
+    from app.models.validation import CaseNoteDetails
+
+    db = world.store.collection.database
+    monkeypatch.setattr(staff_credentials, "_database", lambda _: db)
+    staff_credentials.seed_staff_credentials(workflow_settings, world.config.agent_principals)
+    world.config.agent_auth_source = "mongodb"
+    collection = db[workflow_settings.mongodb_staff_credentials_collection]
+    details = CaseNoteDetails(
+        customer_id="NXC-0010", case_id="NXCASE-000004", text="Please take this on high priority."
+    )
+    world.bank.CASES[details.case_id] = {
+        "case_id": details.case_id,
+        "customer_id": details.customer_id,
+        "category": "LOAN_ENQUIRY",
+        "priority": "LOW",
+        "summary": "Home-loan documents enquiry",
+        "related_application_id": None,
+        "status": "OPEN",
+        "created_at": datetime.now(UTC).isoformat(),
+        "notes": [],
+        "escalation": None,
+        "_version": 1,
+    }
+    original = agent_service.validate_service_request
+
+    async def validate(*args):
+        result = await original(*args)
+        if len(world.retrievals) == 2:
+            principal = "owner" if revoked == "owner" else "reviewer"
+            change = (
+                {"customer_ids": []}
+                if revoked == "scope"
+                else {"can_approve": False}
+                if revoked == "review_permission"
+                else {"enabled": False}
+            )
+            collection.update_one({"principal_id": principal}, {"$set": change})
+        return result
+
+    monkeypatch.setattr(agent_service, "validate_service_request", validate)
+
+    async def run():
+        async with world.clients() as caller:
+            prepared = await caller.post(
+                "/v2/agent/runs",
+                headers=OWNER,
+                json={
+                    "query": "Append this note to the customer's case.",
+                    "as_of": "2026-10-01",
+                    "customer_id": "NXC-0010",
+                    "action": "addCaseNote",
+                    "case_note_details": details.model_dump(mode="json"),
+                },
+            )
+            assert prepared.status_code == 201
+            pending = prepared.json()
+            assert pending["status"] == "pending_approval"
+            response = await caller.post(
+                f"/v2/agent/runs/{pending['run_id']}/approval",
+                headers=REVIEWER,
+                json={"decision": "approve", "proposal_hash": pending["proposal_hash"]},
+            )
+            assert response.status_code == 403
+            assert world.bank.COUNTERS["note"] == 0
+            assert world.bank.CASES[details.case_id]["notes"] == []
+
+    asyncio.run(run())

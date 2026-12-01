@@ -11,7 +11,7 @@ from app.core.config import Settings
 def workflow_settings(settings: Settings) -> Settings:
     from uuid import uuid4
 
-    return settings.model_copy(update={"mongodb_db": "nexa_agent_test_" + uuid4().hex})
+    return settings.model_copy(update={"mongodb_db": "nexa_" + uuid4().hex})
 
 
 @pytest.fixture

@@ -32,13 +32,15 @@ from app.models.answer import AnswerResponse
 from app.models.retrieval import RetrieveRequest, RetrieveResponse
 from app.models.validation import (
     SubmittedCase,
+    SubmittedCaseEscalation,
+    SubmittedCaseNote,
     SubmittedServiceRequest,
     ValidationAccess,
     ValidationResult,
 )
 from app.services.agent_mcp_retrieval import retrieve_over_mcp
 from app.services.agent_retrieval import retrieve_over_http
-from app.services.transactions import read_transactions
+from app.services.customer_context import read_customer_context
 from app.services.validation import validate_service_request
 
 logger = structlog.get_logger()
@@ -54,7 +56,10 @@ def build_workflow(
     agent_settings: AgentSettings | None = None,
     checkpointer: BaseCheckpointSaver | None = None,
     actioner: Callable[
-        [AgentRequest, ValidationResult, str], Awaitable[SubmittedServiceRequest | SubmittedCase]
+        [AgentRequest, ValidationResult, str],
+        Awaitable[
+            SubmittedServiceRequest | SubmittedCase | SubmittedCaseNote | SubmittedCaseEscalation
+        ],
     ]
     | None = None,
 ) -> CompiledStateGraph:
@@ -97,6 +102,10 @@ def build_workflow(
         routing_request = value.model_dump(mode="json")
         if routing_request["action_details"] is not None:
             routing_request["action_details"].pop("notes", None)
+        if routing_request["case_note_details"] is not None:
+            routing_request["case_note_details"].pop("text", None)
+        if value.case_escalation_details is not None:
+            routing_request["case_escalation_details"].pop("summary", None)
         variables = {"request": json.dumps(routing_request)}
         with prompt_annotation_context(
             ORCHESTRATOR_PROMPT,
@@ -104,9 +113,14 @@ def build_workflow(
             prompt_id=ORCHESTRATOR_PROMPT_ID,
             version=ORCHESTRATOR_PROMPT_VERSION,
         ):
-            return IntentDecision.model_validate(
+            result = IntentDecision.model_validate(
                 await classification.ainvoke(variables, config={"callbacks": callbacks})
             )
+            if value.case_note_details is not None:
+                result = result.model_copy(update={"case_note_details": None})
+            if value.case_escalation_details is not None:
+                result = result.model_copy(update={"case_escalation_details": None})
+            return result
 
     async def retrieve(value: RetrieveRequest) -> RetrieveResponse:
         """Retrieve scoped policy evidence through the configured retrieval integration."""
@@ -149,7 +163,7 @@ def build_workflow(
 
     async def customer_read(value: AgentRequest) -> AgentResponse:
         assert banking_client is not None
-        return await read_transactions(value, banking_client, access)
+        return await read_customer_context(value, banking_client, access)
 
     return build_agent_graph(
         RunnableLambda(classify),

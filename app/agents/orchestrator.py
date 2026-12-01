@@ -4,6 +4,7 @@ Node names, state keys and model import paths are retained for saved-run compati
 
 from __future__ import annotations
 
+import re
 from collections.abc import Awaitable, Callable
 from typing import TypedDict
 
@@ -12,6 +13,7 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import interrupt
+from pydantic import ValidationError
 
 from app.agents.guardrails import unsafe_input
 from app.models.agent import AgentRequest, AgentResponse, IntentDecision, MissingField
@@ -19,11 +21,25 @@ from app.models.agent_run import ApprovalDecision, proposal_digest
 from app.models.answer import AnswerResponse
 from app.models.retrieval import RetrieveRequest, RetrieveResponse
 from app.models.validation import (
+    CaseBody,
+    CaseEscalationDetails,
     ServiceRequestDetails,
     SubmittedCase,
+    SubmittedCaseEscalation,
+    SubmittedCaseNote,
     SubmittedServiceRequest,
     ValidationAccess,
     ValidationResult,
+)
+
+_CASE_SUMMARY = re.compile(
+    r"(?:^|[.!?]\s+)[ \t]*summary[ \t]*:[ \t]*(?P<summary>.*?)(?=\r?\nClarification:|\Z)",
+    re.IGNORECASE | re.MULTILINE | re.DOTALL,
+)
+_CASE_APPROVAL_INSTRUCTION = re.compile(
+    r"(?:^|(?<=[.!?])\s+|\r?\n)[ \t]*(?:please\s+)?(?:obtain|get|ask for|request)\s+"
+    r"(?:(?:reviewer|human)\s+)?approval\s+before\s+(?:submitting|submission)[.!]?\s*\Z",
+    re.IGNORECASE,
 )
 
 
@@ -71,7 +87,10 @@ def build_agent_graph(
     | None = None,
     access: ValidationAccess | None = None,
     actioner: Callable[
-        [AgentRequest, ValidationResult, str], Awaitable[SubmittedServiceRequest | SubmittedCase]
+        [AgentRequest, ValidationResult, str],
+        Awaitable[
+            SubmittedServiceRequest | SubmittedCase | SubmittedCaseNote | SubmittedCaseEscalation
+        ],
     ]
     | None = None,
     checkpointer: BaseCheckpointSaver | None = None,
@@ -115,10 +134,19 @@ def build_agent_graph(
                     missing_fields=[],
                 )
             }
+        customer_ids = set(re.findall(r"\bNXC-[0-9]{4}\b", request.query))
+        if request.customer_id is None and len(customer_ids) == 1:
+            request = request.model_copy(update={"customer_id": next(iter(customer_ids))})
         decision = IntentDecision.model_validate(await classifier.ainvoke(request))
         if decision.intent == "forbidden":
             return {"decision": decision}
-        missing = list(decision.missing_fields)
+        missing = [
+            field
+            for field in decision.missing_fields
+            if field != "customer_id" or request.customer_id is None
+        ]
+        if len(customer_ids) > 1 or (customer_ids and request.customer_id not in customer_ids):
+            missing.append("customer_id")
         updates = {}
         scope_fields: tuple[MissingField, ...] = ("product_id", "as_of", "customer_id", "action")
         for field in scope_fields:
@@ -126,6 +154,8 @@ def build_agent_graph(
             if explicit is not None and extracted is not None and explicit != extracted:
                 missing.append(field)
             updates[field] = explicit if explicit is not None else extracted
+        if updates["as_of"] is None:
+            updates["as_of"] = request.default_as_of
         details = request.action_details
         if decision.request_type is not None:
             if details is not None and details.request_type != decision.request_type:
@@ -141,14 +171,63 @@ def build_agent_graph(
             else:
                 details = details.model_copy(update={"loan_account_id": decision.loan_account_id})
         updates["action_details"] = details
-        for field in ("case_details", "transactions"):
+        for field in (
+            "case_details",
+            "case_note_details",
+            "case_escalation_details",
+            "transactions",
+            "customer_read",
+        ):
             supplied, extracted = getattr(request, field), getattr(decision, field)
             if supplied is not None and extracted is not None and supplied != extracted:
                 missing.append(field)
             updates[field] = supplied if supplied is not None else extracted
-        resolved = AgentRequest.model_validate({**request.model_dump(), **updates})
-        if (resolved.case_details is not None and resolved.action_details is not None) or (
-            resolved.transactions is not None and resolved.action is not None
+        for field, action_name, schema in (
+            ("case_details", "createCase", CaseBody),
+            ("case_escalation_details", "escalateCase", CaseEscalationDetails),
+        ):
+            if updates["action"] != action_name or getattr(request, field) is not None:
+                continue
+            summary = _CASE_SUMMARY.search(request.query)
+            extracted_details = getattr(decision, field)
+            if summary is not None and extracted_details is not None:
+                text = _CASE_APPROVAL_INSTRUCTION.sub("", summary["summary"]).strip()
+                try:
+                    updates[field] = schema.model_validate(
+                        {**extracted_details.model_dump(), "summary": text}
+                    )
+                except ValidationError:
+                    missing.append(field)
+        # The saved proposal binds the resolved date independently of the workspace fallback.
+        resolved = AgentRequest.model_validate(
+            {**request.model_dump(), **updates, "default_as_of": None}
+        )
+        if (
+            sum(
+                value is not None
+                for value in (
+                    resolved.case_details,
+                    resolved.case_note_details,
+                    resolved.case_escalation_details,
+                    resolved.action_details,
+                )
+            )
+            > 1
+            or (resolved.transactions is not None and resolved.action is not None)
+            or (
+                resolved.customer_read is not None
+                and any(
+                    value is not None
+                    for value in (
+                        resolved.transactions,
+                        resolved.action,
+                        resolved.case_details,
+                        resolved.case_note_details,
+                        resolved.case_escalation_details,
+                        resolved.action_details,
+                    )
+                )
+            )
         ):
             missing.append("question")
         if (
@@ -179,6 +258,41 @@ def build_agent_graph(
                 missing.append("as_of")
             if resolved.case_details is None:
                 missing.append("case_details")
+            elif resolved.case_details.category == "TRANSACTION_DISPUTE":
+                transactions = set(re.findall(r"\bNXT-[0-9]{6}-[0-9]{4}\b", request.query))
+                linked = resolved.case_details.related_transaction_id
+                if len(transactions) > 1 or (
+                    (transactions or request.case_details is None) and linked not in transactions
+                ):
+                    missing.append("case_details")
+        if decision.intent == "supported_action" and resolved.action == "addCaseNote":
+            if resolved.as_of is None:
+                missing.append("as_of")
+            identifiers = set(re.findall(r"\bNXCASE-[0-9]{6}\b", request.query))
+            if (
+                resolved.case_note_details is None
+                or len(identifiers) > 1
+                or (identifiers and resolved.case_note_details.case_id not in identifiers)
+            ):
+                missing.append("case_note_details")
+        if (
+            decision.intent == "supported_action"
+            and resolved.action == "escalateCase"
+            and validator is not None
+        ):
+            if resolved.as_of is None:
+                missing.append("as_of")
+            case_ids = set(re.findall(r"\bNXCASE-[0-9]{6}\b", request.query))
+            escalation = resolved.case_escalation_details
+            if (
+                escalation is None
+                or len(case_ids) > 1
+                or (
+                    (case_ids or request.case_escalation_details is None)
+                    and escalation.case_id not in case_ids
+                )
+            ):
+                missing.append("case_escalation_details")
         if (
             decision.intent == "supported_action"
             and resolved.action == "createServiceRequest"
@@ -198,6 +312,12 @@ def build_agent_graph(
                 and resolved.product_id is None
             ):
                 missing.append("product_id")
+        if (
+            decision.intent == "missing_information"
+            and resolved.customer_read is not None
+            and not missing
+        ):
+            decision = decision.model_copy(update={"intent": "customer_context"})
         if decision.intent == "missing_information" and not missing:
             missing.append("question")
         if missing:
@@ -224,6 +344,8 @@ def build_agent_graph(
                     "query": (
                         "CIR-2026-07 clause 5.2 existing NexaHome borrowers prepayment opt-in"
                         if opt_in
+                        else "POL-OPS-001 clause 6.1 when to escalate to a human officer"
+                        if state["request"].action == "escalateCase"
                         else "POL-OPS-001 clause 5.1 permitted advisory assistant service requests"
                     ),
                     # Operations policy is bank-wide; the selected product stays in AgentRequest.
@@ -251,7 +373,10 @@ def build_agent_graph(
             "action_details": "the required action details",
             "question": "the specific question or request",
             "case_details": "the case category, priority, summary and customer ID",
+            "case_note_details": "the existing case ID, authorized customer ID and exact note text",
+            "case_escalation_details": "the existing case ID, authorized customer ID, reason and summary",
             "transactions": "the transaction account and date/limit scope",
+            "customer_read": "one customer read: accounts and loans, or income",
         }
         guidance: dict[MissingField, str] = {
             "product_id": "Choose NexaHome (NEXA-HL), NexaFlex (NEXA-PL), "
@@ -266,8 +391,11 @@ def build_agent_graph(
             "need your loan account ID. Confirm one request type and one loan if they conflict.",
             "question": "Ask about published policy or request one supported service at a time: "
             "a case, owned-account transactions, statement copy, callback, re-KYC reminder, interest certificate, or prepayment opt-in.",
-            "case_details": "For a loan enquiry, provide the customer ID, category LOAN_ENQUIRY, priority LOW, NORMAL or HIGH, and a short description. A different reviewer must approve before submission.",
+            "case_details": "Provide the customer ID, category, priority LOW, NORMAL or HIGH, and a short description. For TRANSACTION_DISPUTE, include one transaction ID in NXT-000000-0000 format. A different reviewer must approve before submission.",
+            "case_note_details": "Provide one NXCASE-000000 case ID, your authorized NXC-0000 customer ID and the exact note text. A different reviewer must approve. Adding a note does not change case priority.",
+            "case_escalation_details": "Provide one existing case ID, your authorized customer ID, the escalation reason and a short factual summary. A different reviewer must approve.",
             "transactions": "Provide your customer ID and an owned account ID if you have several accounts, plus the requested date range and maximum count.",
+            "customer_read": "Choose accounts and loans, or income details, for one authorized customer.",
         }
         missing = state["decision"].missing_fields
         details = state["request"].action_details
@@ -301,8 +429,21 @@ def build_agent_graph(
 
     async def customer_context(state: AgentState) -> AgentState:
         """Read supported customer facts or report an unavailable customer integration."""
-        if customer_reader is not None and state["request"].transactions is not None:
+        if customer_reader is not None and (
+            state["request"].transactions is not None or state["request"].customer_read is not None
+        ):
             return {"response": await customer_reader(state["request"])}
+        if state["request"].customer_read is not None or state["request"].transactions is not None:
+            return {
+                "response": AgentResponse(
+                    intent="customer_context",
+                    status="unavailable",
+                    message="The banking service connection is not configured.",
+                    suggestions=[
+                        "Ask the operator to connect the banking service for the active environment profile. Do not enter backend API keys or OAuth tokens in chat."
+                    ],
+                )
+            }
         return {
             "response": AgentResponse(
                 intent="customer_context",
@@ -316,28 +457,68 @@ def build_agent_graph(
         """Check scoped service-request capability before retrieving policy evidence."""
         request = state["request"]
         if validator is not None and (
-            request.action_details is not None or request.case_details is not None
+            request.action_details is not None
+            or request.case_details is not None
+            or request.case_note_details is not None
+            or request.case_escalation_details is not None
         ):
+            if access is None:
+                return {
+                    "response": AgentResponse(
+                        intent="supported_action",
+                        status="blocked",
+                        message="Sign in to prepare a banking request.",
+                        suggestions=[
+                            "Open Banking access and approvals and enter your named Agent credential. Then submit your request again. A different authorized reviewer must approve any proposal before submission."
+                        ],
+                    )
+                }
+            if request.customer_id not in access.customer_ids:
+                return {
+                    "response": AgentResponse(
+                        intent="supported_action",
+                        status="blocked",
+                        message="Your credential does not have permission for this customer.",
+                        suggestions=[
+                            "Use an authorized customer ID, or ask an administrator to review your customer permissions. A different authorized reviewer is required for approval."
+                        ],
+                    )
+                }
             is_case = (
                 request.action == "createCase"
                 and request.case_details is not None
                 and request.case_details.customer_id == request.customer_id
+                and request.action_details is None
+                and request.case_note_details is None
+                and request.case_escalation_details is None
+            )
+            is_note = (
+                request.action == "addCaseNote"
+                and request.case_note_details is not None
+                and request.case_note_details.customer_id == request.customer_id
+                and request.case_details is None
+                and request.action_details is None
+                and request.case_escalation_details is None
+            )
+            is_escalation = (
+                request.action == "escalateCase"
+                and request.case_escalation_details is not None
+                and request.case_escalation_details.customer_id == request.customer_id
+                and request.case_details is None
+                and request.case_note_details is None
                 and request.action_details is None
             )
             is_service = (
                 request.action == "createServiceRequest"
                 and request.action_details is not None
                 and request.case_details is None
+                and request.case_note_details is None
+                and request.case_escalation_details is None
             )
-            if (
-                access is None
-                or request.customer_id not in access.customer_ids
-                or not (is_case or is_service)
-                or (
-                    request.action_details is not None
-                    and request.action_details.request_type == "OPT_IN_CIR_2026_07_PART_PREPAY"
-                    and request.product_id != "NEXA-HL"
-                )
+            if not (is_case or is_note or is_escalation or is_service) or (
+                request.action_details is not None
+                and request.action_details.request_type == "OPT_IN_CIR_2026_07_PART_PREPAY"
+                and request.product_id != "NEXA-HL"
             ):
                 return {
                     "response": AgentResponse(
@@ -430,12 +611,20 @@ def build_agent_graph(
             "response": AgentResponse(
                 intent="supported_action",
                 status="submitted",
-                message="The bank created the approved case."
+                message="The bank added the approved case note. The case priority was not changed."
+                if isinstance(result, SubmittedCaseNote)
+                else "The bank created the approved case."
                 if isinstance(result, SubmittedCase)
+                else "The bank escalated the approved case to a human officer."
+                if isinstance(result, SubmittedCaseEscalation)
                 else "The bank accepted the service request. It has not necessarily completed it.",
                 validation=state["validation"],
                 submission=result if isinstance(result, SubmittedServiceRequest) else None,
                 case_submission=result if isinstance(result, SubmittedCase) else None,
+                case_note_submission=result if isinstance(result, SubmittedCaseNote) else None,
+                case_escalation_submission=result
+                if isinstance(result, SubmittedCaseEscalation)
+                else None,
             )
         }
 
